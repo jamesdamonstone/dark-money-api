@@ -42,6 +42,8 @@
 //   POST /api/reset-password {token, password}                    -> {ok} (1-hour single-use token; burns all sessions)
 //   GET  /api/reset?token=                                        -> HTML reset form
 //   GET  /api/admin/mail-jobs / POST /api/admin/mail-jobs-sent    -> pending outgoing mail for the owner's mail watch
+//   POST /api/click         {store, kind} (session)               -> {ok} (store-tap logging from the app; fire-and-forget)
+//   GET  /api/admin/activity?days=N  header x-admin-key           -> {ok, days, streaks, member_labels} (daily logins, daily actives, clicks by store/member, live + top streaks; days are America/Chicago)
 //   GET  /api/admin/export  header x-admin-key                    -> full raw dump of members + local stores (backup format 2)
 //   POST /api/admin/import  {stores} header x-admin-key           -> write an export back (restore; passwords survive)
 // Local (brick-and-mortar, James Nov 24, 2026): businesses pay a % on in-person
@@ -436,6 +438,47 @@ async function loadSecurityEvents(secStore, sinceMs) {
   } catch { return []; }
 }
 
+// Activity log (Dec 1, 2026): per-day member activity in its own Blobs
+// store "activity", one JSON doc per Chicago day at key "day:YYYY-MM-DD":
+// { logins: [{m, ts}], actives: [member_id...], clicks: [{m, s, k, ts}] }.
+// Logins are explicit /login and /join successes; actives are members
+// whose session validated that day (the app opened while signed in),
+// deduped per day; clicks are store taps the app reports (kind "open" =
+// card tap through to the store, "copy" = copy-link tap). Read back
+// through GET /admin/activity. Every helper swallows store errors —
+// activity logging must never break a request.
+const ACT_DAY_CAP = 5000;
+
+function chicagoToday() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date());
+}
+
+async function loadActDay(actStore, day) {
+  try {
+    const raw = await actStore.get("day:" + day);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p && typeof p === "object") return { logins: Array.isArray(p.logins) ? p.logins : [], actives: Array.isArray(p.actives) ? p.actives : [], clicks: Array.isArray(p.clicks) ? p.clicks : [] };
+    }
+  } catch { /* start fresh */ }
+  return { logins: [], actives: [], clicks: [] };
+}
+
+async function recordActivity(actStore, kind, memberId, extra) {
+  try {
+    if (!memberId) return;
+    const day = chicagoToday();
+    const rec = await loadActDay(actStore, day);
+    if (kind === "login") rec.logins.push({ m: memberId, ts: Date.now() });
+    else if (kind === "active") { if (rec.actives.includes(memberId)) return; rec.actives.push(memberId); }
+    else if (kind === "click") rec.clicks.push({ m: memberId, ts: Date.now(), ...(extra || {}) });
+    else return;
+    if (rec.logins.length > ACT_DAY_CAP) rec.logins = rec.logins.slice(rec.logins.length - ACT_DAY_CAP);
+    if (rec.clicks.length > ACT_DAY_CAP) rec.clicks = rec.clicks.slice(rec.clicks.length - ACT_DAY_CAP);
+    await actStore.set("day:" + day, JSON.stringify(rec));
+  } catch { /* never break the request */ }
+}
+
 async function joinThrottled(secStore, ip) {
   try {
     const list = await loadTsList(secStore, "join:ip:" + ip, JOIN_WINDOW_MS);
@@ -558,6 +601,7 @@ export default async (req) => {
   const store = getStore({ name: "members", consistency: "strong" });
   const secStore = getStore({ name: "security", consistency: "strong" });
   const sessStore = getStore({ name: "sessions", consistency: "strong" });
+  const actStore = getStore({ name: "activity", consistency: "strong" });
 
   // Admin gate, centralized: every /admin/* route needs the admin key.
   // Failed key attempts are counted per IP in the security store; past 20
@@ -661,6 +705,7 @@ export default async (req) => {
     if (verifyToken) await store.set("vtoken:" + verifyToken, memberId);
 
     const joinSess = await mintSession(sessStore, memberId, data.remember !== false);
+    await recordActivity(actStore, "login", memberId);
     return json({ ok: true, member_id: memberId, existing: false, app_url: APP_BASE + "#" + memberId, ...(joinSess ? { session_token: joinSess.token, session_expires_at: joinSess.expires_at } : {}) }, 201, origin);
   }
 
@@ -698,6 +743,7 @@ export default async (req) => {
       if (!m.pw) return json({ ok: false, error: "no_password_set" }, 401, origin);
       if (!(await checkPassword(password, m.pw))) return fail("invalid_credentials", 401);
       await clearLoginFailures(secStore, email);
+      await recordActivity(actStore, "login", m.member_id);
       await ensureRefCode(store, m);
       const sess = await mintSession(sessStore, m.member_id, data.remember !== false);
       return json({ ok: true, member: { ...publicMember(m), payout: m.payout, ...(await referralInfo(store, m.member_id)) }, ...(sess ? { session_token: sess.token, session_expires_at: sess.expires_at } : {}) }, 200, origin);
@@ -714,6 +760,7 @@ export default async (req) => {
     const m = JSON.parse(raw);
     if (m.pw) return json({ ok: false, error: "password_required" }, 401, origin);
     await clearLoginFailures(secStore, email);
+    await recordActivity(actStore, "login", m.member_id);
     await ensureRefCode(store, m);
     const sess = await mintSession(sessStore, m.member_id, data.remember !== false);
     return json({ ok: true, member: { ...publicMember(m), payout: m.payout, ...(await referralInfo(store, m.member_id)) }, ...(sess ? { session_token: sess.token, session_expires_at: sess.expires_at } : {}) }, 200, origin);
@@ -723,8 +770,25 @@ export default async (req) => {
   if (path === "/session" && req.method === "GET") {
     const s = await requireSession(req, sessStore, store);
     if (!s) return json({ ok: false, error: "session_required" }, 401, origin);
+    await recordActivity(actStore, "active", s.member.member_id);
     await ensureRefCode(store, s.member);
     return json({ ok: true, member: { ...publicMember(s.member), email: s.member.email, payout: s.member.payout, ...(await referralInfo(store, s.member.member_id)) }, session_expires_at: s.expires_at }, 200, origin);
+  }
+
+  // Store-tap logging (Dec 1, 2026): the app fires this as it opens a
+  // store link or copies it — fire-and-forget with keepalive, so the
+  // member never waits on it. Session-gated so the click is tied to a
+  // real member; the store name comes from the app's own registry.
+  if (path === "/click" && req.method === "POST") {
+    const s = await requireSession(req, sessStore, store);
+    if (!s) return json({ ok: false, error: "session_required" }, 401, origin);
+    let data;
+    try { data = await req.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400, origin); }
+    const storeName = (data.store || "").toString().trim().slice(0, 80);
+    if (!storeName) return json({ ok: false, error: "store_required" }, 400, origin);
+    const kind = data.kind === "copy" ? "copy" : "open";
+    await recordActivity(actStore, "click", s.member.member_id, { s: storeName, k: kind });
+    return json({ ok: true }, 200, origin);
   }
 
   if (path === "/logout" && req.method === "POST") {
@@ -1018,6 +1082,66 @@ export default async (req) => {
       counts_1h: tally(events.filter((e) => e.ts >= now - 3600 * 1000)),
       counts_24h: tally(events.filter((e) => e.ts >= now - 24 * 3600 * 1000)),
       events,
+    }, 200, origin);
+  }
+
+  if (path === "/admin/activity" && req.method === "GET") {
+    // Daily member activity (see recordActivity): logins, daily actives
+    // and store clicks per Chicago day, plus the loyalty streak picture —
+    // how many streaks are live right now and the highest ones. ?days=N
+    // (default 14, max 60) controls how many days come back.
+    let days = Number(url.searchParams.get("days") || 14);
+    if (!Number.isFinite(days) || days <= 0) days = 14;
+    if (days > 60) days = 60;
+    const labels = {};
+    const memberListing = await store.list({ prefix: "id:" });
+    for (const blob of memberListing.blobs) {
+      const raw = await store.get(blob.key);
+      if (!raw) continue;
+      try { const m = JSON.parse(raw); labels[m.member_id] = { name: m.name || "", style: m.style || "" }; } catch { /* skip corrupt record */ }
+    }
+    const today = chicagoToday();
+    const out = [];
+    for (let i = 0; i < days; i++) {
+      const day = shiftDay(today, -i);
+      const rec = await loadActDay(actStore, day);
+      const clicksByStore = {};
+      const clicksByMember = {};
+      for (const c of rec.clicks) {
+        clicksByStore[c.s] = (clicksByStore[c.s] || 0) + 1;
+        clicksByMember[c.m] = (clicksByMember[c.m] || 0) + 1;
+      }
+      out.push({
+        date: day,
+        logins: rec.logins.length,
+        login_members: [...new Set(rec.logins.map((e) => e.m))],
+        active_count: rec.actives.length,
+        active_members: rec.actives,
+        clicks: rec.clicks.length,
+        clicks_by_store: clicksByStore,
+        clicks_by_member: clicksByMember,
+      });
+    }
+    // Streaks: a streak is live when its last check-in was today or
+    // yesterday (Chicago) — the same lapse rule loyaltyView applies.
+    const streaks = [];
+    const loyaltyListing = await store.list({ prefix: "loyalty:" });
+    for (const blob of loyaltyListing.blobs) {
+      const raw = await store.get(blob.key);
+      if (!raw) continue;
+      try {
+        const rec = JSON.parse(raw);
+        const memberId = blob.key.slice("loyalty:".length);
+        const live = !!rec.last_date && rec.last_date >= shiftDay(today, -1) && (rec.streak || 0) > 0;
+        streaks.push({ member_id: memberId, streak: rec.streak || 0, last_date: rec.last_date || null, total_checkins: rec.total_checkins || 0, live });
+      } catch { /* skip corrupt record */ }
+    }
+    streaks.sort((a, b) => b.streak - a.streak);
+    return json({
+      ok: true,
+      days: out,
+      streaks: { active_count: streaks.filter((s) => s.live).length, top: streaks.slice(0, 10) },
+      member_labels: labels,
     }, 200, origin);
   }
 
