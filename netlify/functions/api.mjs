@@ -1313,6 +1313,10 @@ export default async (req) => {
       if (!email || email !== (m.email || "").toLowerCase()) return json({ ok: false, error: "email_mismatch" }, 401, origin);
     }
 
+    // Payout policy (James, Dec 1, 2026): the account email must be
+    // confirmed before a payout can be requested.
+    if (!m.email_verified) return json({ ok: false, error: "email_not_verified" }, 403, origin);
+
     // One open request per member — a second tap returns the existing request.
     const existingRaw = await store.get("payout:" + memberId);
     if (existingRaw) {
