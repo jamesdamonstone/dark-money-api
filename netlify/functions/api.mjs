@@ -39,6 +39,7 @@
 //   POST /api/change-password {current_password?, password} (session) -> {ok} (other sessions burned)
 //   POST /api/change-email  {new_email, current_password?} (session)  -> {ok, email} (new address starts unverified)
 //   POST /api/forgot-password {email}                             -> {ok} always (link mailed via /admin/mail-jobs)
+//   POST /api/resend-verification (session)                       -> {ok} (fresh confirmation link mailed via /admin/mail-jobs)
 //   POST /api/reset-password {token, password}                    -> {ok} (1-hour single-use token; burns all sessions)
 //   GET  /api/reset?token=                                        -> HTML reset form
 //   GET  /api/admin/mail-jobs / POST /api/admin/mail-jobs-sent    -> pending outgoing mail for the owner's mail watch
@@ -1017,6 +1018,30 @@ export default async (req) => {
     const m = JSON.parse(raw);
     await ensureRefCode(store, m);
     return json({ ok: true, member: { ...publicMember(m), ...(await referralInfo(store, m.member_id)) } }, 200, origin);
+  }
+
+  // Resend the email-confirmation link. Session-gated: a signed-in,
+  // not-yet-verified member asks for a fresh copy, delivered by the
+  // owner's mail watch through /admin/mail-jobs (the API sends no mail
+  // itself) — the same pipe as password resets. One pending job per
+  // member; a repeat tap while one is queued just answers ok.
+  if (path === "/resend-verification" && req.method === "POST") {
+    const sess = await requireSession(req, sessStore, store);
+    if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
+    const m = sess.member;
+    if (m.email_verified) return json({ ok: true, already_verified: true }, 200, origin);
+    const token = await ensureVerifyToken(store, m);
+    if (!token) return json({ ok: false, error: "verify_unavailable" }, 500, origin);
+    const jobKey = "mailjob:verify:" + m.member_id;
+    const existing = await store.get(jobKey);
+    if (!existing) {
+      await store.set(jobKey, JSON.stringify({
+        type: "verify_email", member_id: m.member_id, email: m.email,
+        verify_url: "https://api.strangefawkes.com/api/verify?token=" + token,
+        created_at: new Date().toISOString(),
+      }));
+    }
+    return json({ ok: true, queued: !existing }, 200, origin);
   }
 
   if (path === "/verify" && req.method === "GET") {
