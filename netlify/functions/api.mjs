@@ -43,7 +43,7 @@
 //   GET  /api/reset?token=                                        -> HTML reset form
 //   GET  /api/admin/mail-jobs / POST /api/admin/mail-jobs-sent    -> pending outgoing mail for the owner's mail watch
 //   POST /api/click         {store, kind} (session)               -> {ok} (store-tap logging from the app; fire-and-forget)
-//   GET  /api/admin/activity?days=N  header x-admin-key           -> {ok, days, streaks, member_labels} (daily logins, daily actives, clicks by store/member, live + top streaks; days are America/Chicago)
+//   GET  /api/admin/activity?days=N  header x-admin-key           -> {ok, days, streaks, referrals, member_labels} (daily logins, daily actives, clicks by store/member, live + top streaks, top referrers; days are America/Chicago)
 //   GET  /api/admin/export  header x-admin-key                    -> full raw dump of members + local stores (backup format 2)
 //   POST /api/admin/import  {stores} header x-admin-key           -> write an export back (restore; passwords survive)
 // Local (brick-and-mortar, James Nov 24, 2026): businesses pay a % on in-person
@@ -1137,10 +1137,36 @@ export default async (req) => {
       } catch { /* skip corrupt record */ }
     }
     streaks.sort((a, b) => b.streak - a.streak);
+    // Referrals: who brought members in. "qualified" = the referred
+    // member has at least one confirmed or paid purchase — the same
+    // bar the referral bonus uses.
+    const allMembers = [];
+    for (const blob of memberListing.blobs) {
+      const raw = await store.get(blob.key);
+      if (!raw) continue;
+      try { allMembers.push(JSON.parse(raw)); } catch { /* skip corrupt record */ }
+    }
+    const refTotals = {};
+    for (const m of allMembers) {
+      if (m.referred_by) refTotals[m.referred_by] = (refTotals[m.referred_by] || 0) + 1;
+    }
+    const refTop = [];
+    for (const rid of Object.keys(refTotals)) {
+      let qualified = 0;
+      for (const m of allMembers) {
+        if (m.referred_by !== rid) continue;
+        const pRaw = await store.get("purchases:" + m.member_id);
+        if (!pRaw) continue;
+        try { const ps = JSON.parse(pRaw); if (Array.isArray(ps) && ps.some((p) => p.status === "confirmed" || p.status === "paid")) qualified++; } catch { /* skip corrupt record */ }
+      }
+      refTop.push({ member_id: rid, total: refTotals[rid], qualified });
+    }
+    refTop.sort((a, b) => b.total - a.total || b.qualified - a.qualified);
     return json({
       ok: true,
       days: out,
       streaks: { active_count: streaks.filter((s) => s.live).length, top: streaks.slice(0, 10) },
+      referrals: { members_with_referrals: refTop.length, top: refTop.slice(0, 10) },
       member_labels: labels,
     }, 200, origin);
   }
