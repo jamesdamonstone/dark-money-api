@@ -43,7 +43,7 @@
 //   GET  /api/reset?token=                                        -> HTML reset form
 //   GET  /api/admin/mail-jobs / POST /api/admin/mail-jobs-sent    -> pending outgoing mail for the owner's mail watch
 //   POST /api/click         {store, kind} (session)               -> {ok} (store-tap logging from the app; fire-and-forget)
-//   GET  /api/admin/activity?days=N  header x-admin-key           -> {ok, days, streaks, referrals, member_labels} (daily logins, daily actives, clicks by store/member, live + top streaks, top referrers; days are America/Chicago)
+//   GET  /api/admin/activity?days=N  header x-admin-key           -> {ok, days, streaks, referrals, unverified, balances, member_labels} (per-day joins/check-ins/logins/actives/clicks, live + top streaks, top referrers, unverified members, money owed; days are America/Chicago)
 //   GET  /api/admin/export  header x-admin-key                    -> full raw dump of members + local stores (backup format 2)
 //   POST /api/admin/import  {stores} header x-admin-key           -> write an export back (restore; passwords survive)
 // Local (brick-and-mortar, James Nov 24, 2026): businesses pay a % on in-person
@@ -1094,13 +1094,39 @@ export default async (req) => {
     if (!Number.isFinite(days) || days <= 0) days = 14;
     if (days > 60) days = 60;
     const labels = {};
+    const membersAll = [];
     const memberListing = await store.list({ prefix: "id:" });
     for (const blob of memberListing.blobs) {
       const raw = await store.get(blob.key);
       if (!raw) continue;
-      try { const m = JSON.parse(raw); labels[m.member_id] = { name: m.name || "", style: m.style || "" }; } catch { /* skip corrupt record */ }
+      try { const m = JSON.parse(raw); labels[m.member_id] = { name: m.name || "", style: m.style || "" }; membersAll.push(m); } catch { /* skip corrupt record */ }
     }
     const today = chicagoToday();
+    // Joins per Chicago day, split by how the member arrived (a
+    // referred_by on the record = came via a referral; none = direct).
+    const chicagoDayOf = (iso) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date(iso));
+    const joinsByDay = {};
+    for (const m of membersAll) {
+      if (!m.joined_at) continue;
+      const d = chicagoDayOf(m.joined_at);
+      if (!joinsByDay[d]) joinsByDay[d] = { total: 0, referral: 0, organic: 0 };
+      joinsByDay[d].total += 1;
+      if (m.referred_by) joinsByDay[d].referral += 1; else joinsByDay[d].organic += 1;
+    }
+    // Loyalty records, read once: they feed both the per-day check-in
+    // counts (from each record's day history) and the streak picture.
+    const checkinsByDay = {};
+    const loyaltyRecs = [];
+    const loyaltyListing = await store.list({ prefix: "loyalty:" });
+    for (const blob of loyaltyListing.blobs) {
+      const raw = await store.get(blob.key);
+      if (!raw) continue;
+      try {
+        const rec = JSON.parse(raw);
+        loyaltyRecs.push({ member_id: blob.key.slice("loyalty:".length), rec });
+        for (const d of loyaltyDates(rec)) checkinsByDay[d] = (checkinsByDay[d] || 0) + 1;
+      } catch { /* skip corrupt record */ }
+    }
     const out = [];
     for (let i = 0; i < days; i++) {
       const day = shiftDay(today, -i);
@@ -1113,6 +1139,10 @@ export default async (req) => {
       }
       out.push({
         date: day,
+        joins: (joinsByDay[day] || {}).total || 0,
+        joins_referral: (joinsByDay[day] || {}).referral || 0,
+        joins_organic: (joinsByDay[day] || {}).organic || 0,
+        checkins: checkinsByDay[day] || 0,
         logins: rec.logins.length,
         login_members: [...new Set(rec.logins.map((e) => e.m))],
         active_count: rec.actives.length,
@@ -1125,27 +1155,16 @@ export default async (req) => {
     // Streaks: a streak is live when its last check-in was today or
     // yesterday (Chicago) — the same lapse rule loyaltyView applies.
     const streaks = [];
-    const loyaltyListing = await store.list({ prefix: "loyalty:" });
-    for (const blob of loyaltyListing.blobs) {
-      const raw = await store.get(blob.key);
-      if (!raw) continue;
-      try {
-        const rec = JSON.parse(raw);
-        const memberId = blob.key.slice("loyalty:".length);
-        const live = !!rec.last_date && rec.last_date >= shiftDay(today, -1) && (rec.streak || 0) > 0;
-        streaks.push({ member_id: memberId, streak: rec.streak || 0, last_date: rec.last_date || null, total_checkins: rec.total_checkins || 0, live });
-      } catch { /* skip corrupt record */ }
+    for (const entry of loyaltyRecs) {
+      const rec = entry.rec;
+      const live = !!rec.last_date && rec.last_date >= shiftDay(today, -1) && (rec.streak || 0) > 0;
+      streaks.push({ member_id: entry.member_id, streak: rec.streak || 0, last_date: rec.last_date || null, total_checkins: rec.total_checkins || 0, live });
     }
     streaks.sort((a, b) => b.streak - a.streak);
     // Referrals: who brought members in. "qualified" = the referred
     // member has at least one confirmed or paid purchase — the same
     // bar the referral bonus uses.
-    const allMembers = [];
-    for (const blob of memberListing.blobs) {
-      const raw = await store.get(blob.key);
-      if (!raw) continue;
-      try { allMembers.push(JSON.parse(raw)); } catch { /* skip corrupt record */ }
-    }
+    const allMembers = membersAll;
     const refTotals = {};
     for (const m of allMembers) {
       if (m.referred_by) refTotals[m.referred_by] = (refTotals[m.referred_by] || 0) + 1;
@@ -1162,11 +1181,36 @@ export default async (req) => {
       refTop.push({ member_id: rid, total: refTotals[rid], qualified });
     }
     refTop.sort((a, b) => b.total - a.total || b.qualified - a.qualified);
+    // Unverified members: signed up but never confirmed their email —
+    // they cannot be paid out until they do.
+    const unverifiedIds = allMembers.filter((m) => !m.email_verified).map((m) => m.member_id);
+    // Money picture across every member's purchase snapshot:
+    // confirmed = owed to members now, pending = in flight, paid = out.
+    const balances = { confirmed_owed: 0, pending: 0, paid: 0 };
+    for (const m of allMembers) {
+      const pRaw = await store.get("purchases:" + m.member_id);
+      if (!pRaw) continue;
+      try {
+        const ps = JSON.parse(pRaw);
+        if (!Array.isArray(ps)) continue;
+        for (const p of ps) {
+          const share = typeof p.member_share === "number" ? p.member_share : 0;
+          if (p.status === "confirmed") balances.confirmed_owed += share;
+          else if (p.status === "pending") balances.pending += share;
+          else if (p.status === "paid") balances.paid += share;
+        }
+      } catch { /* skip corrupt record */ }
+    }
+    balances.confirmed_owed = Math.round(balances.confirmed_owed * 100) / 100;
+    balances.pending = Math.round(balances.pending * 100) / 100;
+    balances.paid = Math.round(balances.paid * 100) / 100;
     return json({
       ok: true,
       days: out,
       streaks: { active_count: streaks.filter((s) => s.live).length, top: streaks.slice(0, 10) },
       referrals: { members_with_referrals: refTop.length, top: refTop.slice(0, 10) },
+      unverified: { count: unverifiedIds.length, member_ids: unverifiedIds },
+      balances,
       member_labels: labels,
     }, 200, origin);
   }
