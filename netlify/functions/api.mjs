@@ -22,6 +22,9 @@
 //   GET  /api/loyalty?id=dm_xxx[&date=YYYY-MM-DD]               -> {ok, streak, bonus_pct, share_pct, lapsed} (a read carrying a valid date auto-records that day's check-in first — Dec 9, 2026)
 //   GET  /api/purchases?id=dm_xxx                               -> {ok, purchases, totals} (member's tracked purchases + balance totals)
 //   POST /api/admin/purchases {member_id, purchases[]} header x-admin-key -> {ok, count} (replaces the member's purchase snapshot; fed by ledger reconciliation)
+//   GET  /api/offerwall/adgem/postback?<macros>&verifier=<hmac>  -> 200 "OK" (AdGem v2 server postback; HMAC-verified, deduped on transaction_id, credits the member's purchases as pending — Play & Earn, Dec 9, 2026)
+//   POST /api/admin/offerwall-config {network, postback_key} header x-admin-key -> {ok} (seeds a wall's postback key into the offerwall store; keys never live in source)
+//   GET  /api/admin/offerwall-events header x-admin-key          -> {ok, count, events} (recorded wall postback events, newest first)
 //   GET  /api/local/businesses                                  -> {ok, businesses} (active local businesses, public fields)
 //   POST /api/local/claim  {member_id, business_id, amount, receipt} -> {ok, claim} (receipt = data URL photo; fingerprint blocks double-claims)
 //   GET  /api/local/claims?id=dm_xxx                            -> {ok, claims, totals} (the member's local claims)
@@ -1568,6 +1571,155 @@ export default async (req) => {
     });
     await store.set("purchases:" + memberId, JSON.stringify(clean));
     return json({ ok: true, member_id: memberId, count: clean.length }, 200, origin);
+  }
+
+  // ---------------- Offerwalls (Play & Earn) ----------------
+  // AdGem v2 (GET) server postbacks. Verification follows AdGem's docs:
+  // HMAC-SHA256 over the full request URL minus the `verifier` parameter,
+  // query rebuilt in its original order with RFC 3986 encoding, keyed with
+  // the property's Postback Key. Conversions dedupe on transaction_id —
+  // AdGem retries a postback up to 3 times and a retry describes the same
+  // conversion. A verified reward postback appends a pending record to the
+  // member's purchases (commission = the payout AdGem pays us; member_share
+  // = the member's current loyalty share of it, capped at the commission —
+  // the same hard cap as shopping). Confirmation happens later, when the
+  // network's monthly payment actually lands (the wallet rules sketch,
+  // Dec 9, 2026); reversals land as status flips on the same record id.
+  const owStore = getStore({ name: "offerwall", consistency: "strong" });
+  // Local helpers (the Local section's isAdmin/money2 are declared further
+  // down the handler — const TDZ — so this block carries its own).
+  const owIsAdmin = () => {
+    const k = (typeof Netlify !== "undefined" && Netlify.env && Netlify.env.get("ADMIN_KEY")) || process.env.ADMIN_KEY || "";
+    const given = req.headers.get("x-admin-key") || "";
+    return !!k && !!given && given === k;
+  };
+  const owMoney = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN; };
+
+  function rfc3986(s) {
+    return encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  }
+  async function hmacSha256Hex(key, msg) {
+    const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(msg));
+    return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  function timingSafeEq(a, b) {
+    if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return diff === 0;
+  }
+
+  if (path === "/admin/offerwall-config" && req.method === "POST") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    let data;
+    try { data = await req.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400, origin); }
+    const network = (data.network || "").toString().trim().slice(0, 20);
+    const postbackKey = (data.postback_key || "").toString().trim().slice(0, 200);
+    if (!/^[a-z0-9_-]+$/.test(network) || !postbackKey) return json({ ok: false, error: "invalid_config" }, 400, origin);
+    await owStore.set("config:" + network, JSON.stringify({ postback_key: postbackKey, set_at: new Date().toISOString() }));
+    return json({ ok: true, network }, 200, origin);
+  }
+
+  if (path === "/admin/offerwall-events" && req.method === "GET") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    const listing = await owStore.list({ prefix: "event:" });
+    const events = [];
+    for (const blob of listing.blobs) {
+      const rawEv = await owStore.get(blob.key);
+      if (!rawEv) continue;
+      try { events.push(JSON.parse(rawEv)); } catch { /* skip corrupt record */ }
+    }
+    events.sort((a, b) => (b.received_at || "").localeCompare(a.received_at || ""));
+    return json({ ok: true, count: events.length, events: events.slice(0, 100) }, 200, origin);
+  }
+
+  if (path === "/offerwall/adgem/postback" && req.method === "GET") {
+    const okText = () => new Response("OK", { status: 200, headers: { "content-type": "text/plain" } });
+    const params = {};
+    for (const [k, v] of url.searchParams.entries()) params[k] = v;
+    const txId = (params.transaction_id || "").toString().trim().slice(0, 80);
+    if (!txId) return json({ ok: false, error: "missing_transaction_id" }, 400, origin);
+    const eventKey = "event:adgem:" + txId;
+    const priorRaw = await owStore.get(eventKey);
+    if (priorRaw) {
+      try { if (JSON.parse(priorRaw).credited) return okText(); } catch { /* fall through and reprocess */ }
+    }
+    const recordEvent = async (ev) => {
+      if (priorRaw) return;
+      await owStore.set(eventKey, JSON.stringify({ network: "adgem", transaction_id: txId, received_at: new Date().toISOString(), ...ev }));
+    };
+
+    let postbackKey = "";
+    const cfgRaw = await owStore.get("config:adgem");
+    if (cfgRaw) { try { postbackKey = JSON.parse(cfgRaw).postback_key || ""; } catch { postbackKey = ""; } }
+    if (!postbackKey) {
+      // No key seeded yet (property not yet submitted): record the raw
+      // event for the audit trail but credit nothing — money only ever
+      // moves on a verified postback.
+      await recordEvent({ verified: false, credited: false, reason: "no_key_configured", player_id: params.player_id || null, payout: params.payout || null });
+      return okText();
+    }
+
+    const verifier = (params.verifier || "").toString().trim().toLowerCase();
+    const parts = [];
+    for (const [k, v] of url.searchParams.entries()) {
+      if (k === "verifier") continue;
+      parts.push(rfc3986(k) + "=" + rfc3986(v));
+    }
+    const signedUrl = url.protocol + "//" + url.host + url.pathname + "?" + parts.join("&");
+    const expected = await hmacSha256Hex(postbackKey, signedUrl);
+    if (!verifier || !timingSafeEq(expected, verifier)) {
+      await recordEvent({ verified: false, credited: false, reason: "bad_verifier", player_id: params.player_id || null, payout: params.payout || null });
+      return json({ ok: false, error: "invalid_verifier" }, 403, origin);
+    }
+
+    // Verified from here on.
+    if ((params.nonpayable_install_goal || "").toString() === "true") {
+      await recordEvent({ verified: true, credited: false, type: "install", player_id: params.player_id || null });
+      return okText();
+    }
+    const memberId = (params.player_id || "").toString().trim();
+    const payout = owMoney(params.payout);
+    if (!/^dm_[A-Za-z0-9]{10}$/.test(memberId) || !(payout > 0)) {
+      await recordEvent({ verified: true, credited: false, reason: "unknown_player_or_zero_payout", player_id: params.player_id || null, payout: params.payout || null });
+      return okText();
+    }
+    const memberRaw = await store.get("id:" + memberId);
+    if (!memberRaw) {
+      await recordEvent({ verified: true, credited: false, reason: "unknown_player", player_id: memberId, payout });
+      return okText();
+    }
+    const pRaw = await store.get("purchases:" + memberId);
+    let purchases = [];
+    if (pRaw) { try { const parsed = JSON.parse(pRaw); if (Array.isArray(parsed)) purchases = parsed; } catch { purchases = []; } }
+    const recId = "adgem:" + txId;
+    if (purchases.some((p) => p && p.id === recId)) {
+      await recordEvent({ verified: true, credited: true, duplicate: true, member_id: memberId, payout });
+      return okText();
+    }
+    const todayStr = new Date().toISOString().slice(0, 10);
+    let loyRec = null;
+    const loyRaw = await store.get("loyalty:" + memberId);
+    if (loyRaw) { try { loyRec = JSON.parse(loyRaw); } catch { loyRec = null; } }
+    const rq = await qualifiedReferralCount(store, memberId);
+    const sharePct = loyaltyView(loyRec, todayStr, rq.qualified, rq.total).share_pct;
+    const memberShare = Math.min(Math.round(payout * sharePct) / 100, payout);
+    purchases.push({
+      id: recId,
+      store: "Play & Earn — AdGem",
+      date: todayStr,
+      sale_amount: 0,
+      commission: payout,
+      member_share: memberShare,
+      status: "pending",
+      source: "adgem",
+      campaign_id: (params.campaign_id || "").toString().slice(0, 40) || null,
+      goal_id: (params.goal_id || "").toString().slice(0, 40) || null,
+    });
+    await store.set("purchases:" + memberId, JSON.stringify(purchases));
+    await recordEvent({ verified: true, credited: true, member_id: memberId, payout, member_share: memberShare, share_pct: sharePct });
+    return okText();
   }
 
   // ---------------- Local (brick-and-mortar) ----------------
