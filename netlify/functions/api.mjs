@@ -25,6 +25,7 @@
 //   GET  /api/offerwall/adgem/postback?<macros>&verifier=<hmac>  -> 200 "OK" (AdGem v2 server postback; HMAC-verified, deduped on transaction_id, credits the member's purchases as pending — Play & Earn, Dec 9, 2026)
 //   POST /api/admin/offerwall-config {network, postback_key} header x-admin-key -> {ok} (seeds a wall's postback key into the offerwall store; keys never live in source)
 //   GET  /api/admin/offerwall-events header x-admin-key          -> {ok, count, events} (recorded wall postback events, newest first)
+//   POST /api/admin/offerwall-block {member_id, blocked} header x-admin-key -> {ok, offerwall_blocked} (household lockout: the member never earns from the wall; set on Whitney's account Dec 9, 2026 at James's direction)
 //   GET  /api/local/businesses                                  -> {ok, businesses} (active local businesses, public fields)
 //   POST /api/local/claim  {member_id, business_id, amount, receipt} -> {ok, claim} (receipt = data URL photo; fingerprint blocks double-claims)
 //   GET  /api/local/claims?id=dm_xxx                            -> {ok, claims, totals} (the member's local claims)
@@ -159,7 +160,7 @@ function validEmail(e) {
 }
 
 function publicMember(m) {
-  return { member_id: m.member_id, name: m.name, joined_at: m.joined_at, style: m.style, has_password: !!m.pw, ref_code: m.ref_code || null, email_verified: !!m.email_verified };
+  return { member_id: m.member_id, name: m.name, joined_at: m.joined_at, style: m.style, has_password: !!m.pw, ref_code: m.ref_code || null, email_verified: !!m.email_verified, offerwall_blocked: !!m.offerwall_blocked };
 }
 
 // Email verification tokens: 24 chars from the same unambiguous alphabet,
@@ -1634,6 +1635,21 @@ export default async (req) => {
     return json({ ok: true, count: events.length, events: events.slice(0, 100) }, 200, origin);
   }
 
+  if (path === "/admin/offerwall-block" && req.method === "POST") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    let data;
+    try { data = await req.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400, origin); }
+    const memberId = (data.member_id || "").toString().trim();
+    if (!/^dm_[A-Za-z0-9]{10}$/.test(memberId)) return json({ ok: false, error: "invalid_member" }, 400, origin);
+    const raw = await store.get("id:" + memberId);
+    if (!raw) return json({ ok: false, error: "invalid_member" }, 404, origin);
+    let m;
+    try { m = JSON.parse(raw); } catch { return json({ ok: false, error: "corrupt_member" }, 500, origin); }
+    m.offerwall_blocked = data.blocked !== false;
+    await store.set("id:" + memberId, JSON.stringify(m));
+    return json({ ok: true, member_id: memberId, offerwall_blocked: m.offerwall_blocked }, 200, origin);
+  }
+
   if (path === "/offerwall/adgem/postback" && req.method === "GET") {
     const okText = () => new Response("OK", { status: 200, headers: { "content-type": "text/plain" } });
     const params = {};
@@ -1688,6 +1704,17 @@ export default async (req) => {
     const memberRaw = await store.get("id:" + memberId);
     if (!memberRaw) {
       await recordEvent({ verified: true, credited: false, reason: "unknown_player", player_id: memberId, payout });
+      return okText();
+    }
+    let memberRec = null;
+    try { memberRec = JSON.parse(memberRaw); } catch { memberRec = null; }
+    if (memberRec && memberRec.offerwall_blocked) {
+      // Household lockout (James, Dec 9, 2026): a blocked member never
+      // earns from the wall. The publisher's own household stays out of
+      // the offerwall economy entirely, so its traffic can never read as
+      // self-dealing to the network. The app also hides Play & Earn for
+      // blocked members (publicMember carries the flag).
+      await recordEvent({ verified: true, credited: false, reason: "offerwall_blocked", player_id: memberId, payout });
       return okText();
     }
     const pRaw = await store.get("purchases:" + memberId);
