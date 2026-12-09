@@ -18,8 +18,8 @@
  //                           the email must match the account — the member ID alone is not enough proof)
 //   GET  /api/admin/payout-requests  header x-admin-key         -> {ok, count, requests}
 //   POST /api/admin/payout-sent {member_id}  header x-admin-key -> {ok} (marks a request sent, clearing the queue entry)
-//   POST /api/checkin       {member_id, date}                   -> {ok, streak, bonus_pct, share_pct} (daily loyalty check-in; date = member's local YYYY-MM-DD)
-//   GET  /api/loyalty?id=dm_xxx[&date=YYYY-MM-DD]               -> {ok, streak, bonus_pct, share_pct, lapsed}
+//   POST /api/checkin       {member_id, date}                   -> {ok, streak, bonus_pct, share_pct} (daily loyalty check-in; date = member's local YYYY-MM-DD; legacy manual route — check-in is automatic on GET /loyalty since Dec 9, 2026)
+//   GET  /api/loyalty?id=dm_xxx[&date=YYYY-MM-DD]               -> {ok, streak, bonus_pct, share_pct, lapsed} (a read carrying a valid date auto-records that day's check-in first — Dec 9, 2026)
 //   GET  /api/purchases?id=dm_xxx                               -> {ok, purchases, totals} (member's tracked purchases + balance totals)
 //   POST /api/admin/purchases {member_id, purchases[]} header x-admin-key -> {ok, count} (replaces the member's purchase snapshot; fed by ledger reconciliation)
 //   GET  /api/local/businesses                                  -> {ok, businesses} (active local businesses, public fields)
@@ -518,6 +518,42 @@ function loyaltyDates(rec) {
     for (let i = rec.streak - 1; i >= 0; i--) out.push(shiftDay(rec.last_date, -i));
   }
   return out;
+}
+
+// Apply one day's check-in to a member's loyalty record (idempotent per day:
+// a repeat for the same date changes nothing). Shared by POST /checkin (the
+// legacy manual button) and the automatic check-in on GET /loyalty — James,
+// Dec 9, 2026: check-in is automatic again. Opening the app with a live
+// session IS the day's check-in; no tap required.
+async function applyCheckin(store, memberId, date) {
+  let rec = null;
+  const recRaw = await store.get("loyalty:" + memberId);
+  if (recRaw) { try { rec = JSON.parse(recRaw); } catch { rec = null; } }
+  if (!rec) rec = { streak: 0, last_date: null, total_checkins: 0 };
+  let already = false;
+  if (rec.last_date === date) {
+    // One check-in per day: a repeat the same day changes nothing.
+    already = true;
+  } else if (rec.last_date === shiftDay(date, -1)) {
+    rec.streak = (rec.streak || 0) + 1;
+    rec.last_date = date;
+    rec.total_checkins = (rec.total_checkins || 0) + 1;
+  } else {
+    // First ever check-in, or a missed day — the streak (re)starts at 1.
+    rec.streak = 1;
+    rec.last_date = date;
+    rec.total_checkins = (rec.total_checkins || 0) + 1;
+  }
+  if (!already) {
+    if (!Array.isArray(rec.dates)) rec.dates = loyaltyDates(rec);
+    if (!rec.dates.includes(date)) {
+      rec.dates.push(date);
+      rec.dates.sort();
+      if (rec.dates.length > 90) rec.dates = rec.dates.slice(-90);
+    }
+  }
+  await store.set("loyalty:" + memberId, JSON.stringify(rec));
+  return { rec, already };
 }
 
 function referralBonus(qualifiedCount) {
@@ -1455,34 +1491,7 @@ export default async (req) => {
     const raw = await store.get("id:" + memberId);
     if (!raw) return json({ ok: false, error: "invalid_member" }, 404, origin);
 
-    let rec = null;
-    const recRaw = await store.get("loyalty:" + memberId);
-    if (recRaw) { try { rec = JSON.parse(recRaw); } catch { rec = null; } }
-    if (!rec) rec = { streak: 0, last_date: null, total_checkins: 0 };
-
-    let already = false;
-    if (rec.last_date === date) {
-      // One check-in per day: a repeat POST the same day changes nothing.
-      already = true;
-    } else if (rec.last_date === shiftDay(date, -1)) {
-      rec.streak = (rec.streak || 0) + 1;
-      rec.last_date = date;
-      rec.total_checkins = (rec.total_checkins || 0) + 1;
-    } else {
-      // First ever check-in, or a missed day — the streak (re)starts at 1.
-      rec.streak = 1;
-      rec.last_date = date;
-      rec.total_checkins = (rec.total_checkins || 0) + 1;
-    }
-    if (!already) {
-      if (!Array.isArray(rec.dates)) rec.dates = loyaltyDates(rec);
-      if (!rec.dates.includes(date)) {
-        rec.dates.push(date);
-        rec.dates.sort();
-        if (rec.dates.length > 90) rec.dates = rec.dates.slice(-90);
-      }
-    }
-    await store.set("loyalty:" + memberId, JSON.stringify(rec));
+    const { rec, already } = await applyCheckin(store, memberId, date);
     const rq = await qualifiedReferralCount(store, memberId);
     const view = loyaltyView(rec, date, rq.qualified, rq.total);
     return json({ ok: true, already_checked_in: already, ...view }, 200, origin);
@@ -1498,8 +1507,17 @@ export default async (req) => {
     let rec = null;
     const recRaw = await store.get("loyalty:" + memberId);
     if (recRaw) { try { rec = JSON.parse(recRaw); } catch { rec = null; } }
+    // Automatic check-in (James, Dec 9, 2026): a loyalty read carrying the
+    // member's local date records that day's check-in first — showing up is
+    // checking in. Idempotent per day via applyCheckin.
+    let autoCheckedIn = false;
+    if (validDay(date) && (!rec || rec.last_date !== date)) {
+      const applied = await applyCheckin(store, memberId, date);
+      rec = applied.rec;
+      autoCheckedIn = !applied.already;
+    }
     const rq = await qualifiedReferralCount(store, memberId);
-    return json({ ok: true, member_id: memberId, ...loyaltyView(rec, validDay(date) ? date : null, rq.qualified, rq.total) }, 200, origin);
+    return json({ ok: true, member_id: memberId, checked_in_automatically: autoCheckedIn, ...loyaltyView(rec, validDay(date) ? date : null, rq.qualified, rq.total) }, 200, origin);
   }
 
   if (path === "/purchases" && req.method === "GET") {
