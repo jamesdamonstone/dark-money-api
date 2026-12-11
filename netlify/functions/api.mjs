@@ -1133,11 +1133,13 @@ export default async (req) => {
     const m = JSON.parse(raw);
     await ensureRefCode(store, m);
     await ensureTrackCode(store, m);
-    // Public fields only (publicMember) — no email, no payout method. The
-    // payload carries the member's public tracking code (Dec 11, 2026):
-    // public by design, and this route is how the MCP server translates a
-    // member ID it was handed into the tracking code its links must use.
-    return json({ ok: true, member: { ...publicMember(m), ...(await referralInfo(store, m.member_id)) } }, 200, origin);
+    // Public fields only (publicMember) — no email, no payout method, and
+    // no referralInfo (referred members' first names stay on the
+    // authenticated login/session payloads only). The payload carries the
+    // member's public tracking code (Dec 11, 2026): public by design, and
+    // this route is how the MCP server translates a member ID it was
+    // handed into the tracking code its links must use.
+    return json({ ok: true, member: { ...publicMember(m) } }, 200, origin);
   }
 
   // Resend the email-confirmation link. Session-gated: a signed-in,
