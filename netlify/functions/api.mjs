@@ -7,7 +7,8 @@
 //                           ID login is refused with "password_required" once the member has a password; failed logins are throttled)
 //   POST /api/set-password  {member_id, email, password, current_password?} -> {ok} (sets/replaces the login password;
  //                           requires the account's email, plus the current password once one is set — the member ID
- //                           alone is printed as the sid on every member link, so it is not enough proof on its own)
+ //                           was printed as the sid on member links until Dec 11, 2026 (links now carry the public
+ //                           tracking code instead), so it is not enough proof on its own)
 //   GET  /api/member?id=dm_xxx                                  -> {ok, member} (public fields only)
 //   GET  /api/member?email=a@b.c                                -> {ok, existing} (existence ONLY — no name, no ID; audit P0-1)
 //   GET  /api/verify?token=<verify_token>                       -> HTML page (marks the member's email verified; token is single-use)
@@ -19,7 +20,7 @@
 //   GET  /api/admin/payout-requests  header x-admin-key         -> {ok, count, requests}
 //   POST /api/admin/payout-sent {member_id}  header x-admin-key -> {ok} (marks a request sent, clearing the queue entry)
 //   POST /api/checkin       {member_id, date}                   -> {ok, streak, bonus_pct, share_pct} (daily loyalty check-in; date = member's local YYYY-MM-DD; legacy manual route — check-in is automatic on GET /loyalty since Dec 9, 2026)
-//   GET  /api/loyalty?id=dm_xxx[&date=YYYY-MM-DD]               -> {ok, streak, bonus_pct, share_pct, lapsed} (a read carrying a valid date auto-records that day's check-in first — Dec 9, 2026)
+//   GET  /api/loyalty?id=dm_xxx[&date=YYYY-MM-DD]               -> {ok, streak, bonus_pct, share_pct, lapsed} (a read carrying a valid date auto-records that day's check-in first — Dec 9, 2026; since Dec 11, 2026 the check-in is recorded only for the session's own member — without a matching session the read is read-only)
 //   GET  /api/purchases?id=dm_xxx                               -> {ok, purchases, totals} (member's tracked purchases + balance totals)
 //   POST /api/admin/purchases {member_id, purchases[]} header x-admin-key -> {ok, count} (replaces the member's purchase snapshot; fed by ledger reconciliation)
 //   GET  /api/offerwall/adgem/postback?<macros>&verifier=<hmac>  -> 200 "OK" (AdGem v2 server postback; HMAC-verified, deduped on transaction_id, credits the member's purchases as pending — Play & Earn, Dec 9, 2026)
@@ -67,6 +68,11 @@
 // (`ref_code`, "dmr_" + 8 chars) so invite links never expose the member ID, which
 // doubles as a login credential. Join accepts a ref_code OR a legacy member ID and
 // records `referred_by` as the referrer's member ID either way.
+// Tracking codes (Dec 11, 2026): every member also has a public tracking code
+// (`track_code`, "dmt_" + 10 chars). Tracked affiliate links carry the tracking
+// code as their SID — never the member ID. SIDs resolve through resolveSid,
+// which still accepts a legacy member ID so links minted before this change
+// keep crediting. Same lazy-mint + index pattern as ref codes.
 // Login, member and admin payloads report referral_count plus the referred members'
 // first names. Plumbing only — no referral bonus or payout change rides on it yet.
 // Member IDs: "dm_" + 10 chars (same format as the local link service).
@@ -155,12 +161,70 @@ async function resolveRef(store, ref) {
   return null;
 }
 
+// Tracking codes: "dmt_" + 10 chars from the same unambiguous alphabet
+// (Dec 11, 2026 — Copilot review on the awesome-copilot skill PR). Public —
+// this is the SID printed in every tracked affiliate link, so it is safe to
+// share, unlike the member ID, which doubles as a login credential and must
+// never appear in a link again.
+function newTrackCode() {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  let code = "dmt_";
+  for (const b of bytes) code += ALPHABET[b % ALPHABET.length];
+  return code;
+}
+
+// Make sure a member record carries a track_code, generating and indexing
+// one if not (records created before tracking codes existed get theirs
+// lazily, the first time a payload needs it). The "trackcode:" index maps
+// code -> member_id so SID resolution never has to scan. Returns the code,
+// or null if a unique one could not be minted (payloads then just omit it).
+async function ensureTrackCode(store, m) {
+  if (m && typeof m.track_code === "string" && /^dmt_[A-Za-z0-9]{10}$/.test(m.track_code)) return m.track_code;
+  if (!m || !m.member_id) return null;
+  for (let i = 0; i < 5; i++) {
+    const candidate = newTrackCode();
+    if (await store.get("trackcode:" + candidate)) continue;
+    m.track_code = candidate;
+    await store.set("id:" + m.member_id, JSON.stringify(m));
+    await store.set("trackcode:" + candidate, m.member_id);
+    return candidate;
+  }
+  return null;
+}
+
+// Resolve a tracked link's SID to the member it credits. Accepts a tracking
+// code (dmt_…) via the trackcode index (with the same scan fallback as
+// resolveRef), or a legacy member ID (dm_…) — links minted before tracking
+// codes existed carry the ID itself and must keep crediting. Anything else
+// resolves to null.
+async function resolveSid(store, sid) {
+  if (/^dm_[A-Za-z0-9]{10}$/.test(sid)) {
+    return (await store.get("id:" + sid)) ? sid : null;
+  }
+  if (/^dmt_[A-Za-z0-9]{10}$/.test(sid)) {
+    const byIndex = await store.get("trackcode:" + sid);
+    if (byIndex) return byIndex;
+    // Fall back to a scan in case an index entry is missing.
+    const listing = await store.list({ prefix: "id:" });
+    for (const blob of listing.blobs) {
+      const raw = await store.get(blob.key);
+      if (!raw) continue;
+      try {
+        const m = JSON.parse(raw);
+        if (m.track_code === sid) return m.member_id;
+      } catch { /* skip corrupt record */ }
+    }
+  }
+  return null;
+}
+
 function validEmail(e) {
   return typeof e === "string" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) && e.length <= 254;
 }
 
 function publicMember(m) {
-  return { member_id: m.member_id, name: m.name, joined_at: m.joined_at, style: m.style, has_password: !!m.pw, ref_code: m.ref_code || null, email_verified: !!m.email_verified, offerwall_blocked: !!m.offerwall_blocked };
+  return { member_id: m.member_id, name: m.name, joined_at: m.joined_at, style: m.style, has_password: !!m.pw, ref_code: m.ref_code || null, track_code: m.track_code || null, email_verified: !!m.email_verified, offerwall_blocked: !!m.offerwall_blocked };
 }
 
 // Email verification tokens: 24 chars from the same unambiguous alphabet,
@@ -722,6 +786,15 @@ export default async (req) => {
       if (!(await store.get("refcode:" + candidate))) refCode = candidate;
     }
 
+    // Same for the public tracking code (Dec 11, 2026), indexed for SID
+    // resolution. A mint failure is not fatal — ensureTrackCode will
+    // generate one lazily on the member's first login/lookup.
+    let trackCode = null;
+    for (let i = 0; i < 5 && !trackCode; i++) {
+      const candidate = newTrackCode();
+      if (!(await store.get("trackcode:" + candidate))) trackCode = candidate;
+    }
+
     // Email verification starts unverified with a single-use token. Joining
     // is still instant — nothing waits on the click; the token just lets
     // the member prove the address is theirs whenever they use the link.
@@ -737,12 +810,14 @@ export default async (req) => {
       email_verified: false,
       ...(verifyToken ? { verify_token: verifyToken } : {}),
       ...(refCode ? { ref_code: refCode } : {}),
+      ...(trackCode ? { track_code: trackCode } : {}),
       ...(referredBy ? { referred_by: referredBy } : {}),
       ...(joinPassword ? { pw: await makePasswordRecord(joinPassword) } : {}),
     };
     await store.set("id:" + memberId, JSON.stringify(member));
     await store.set("email:" + email, memberId);
     if (refCode) await store.set("refcode:" + refCode, memberId);
+    if (trackCode) await store.set("trackcode:" + trackCode, memberId);
     if (verifyToken) await store.set("vtoken:" + verifyToken, memberId);
 
     const joinSess = await mintSession(sessStore, memberId, data.remember !== false);
@@ -786,6 +861,7 @@ export default async (req) => {
       await clearLoginFailures(secStore, email);
       await recordActivity(actStore, "login", m.member_id);
       await ensureRefCode(store, m);
+      await ensureTrackCode(store, m);
       const sess = await mintSession(sessStore, m.member_id, data.remember !== false);
       return json({ ok: true, member: { ...publicMember(m), payout: m.payout, ...(await referralInfo(store, m.member_id)) }, ...(sess ? { session_token: sess.token, session_expires_at: sess.expires_at } : {}) }, 200, origin);
     }
@@ -803,6 +879,7 @@ export default async (req) => {
     await clearLoginFailures(secStore, email);
     await recordActivity(actStore, "login", m.member_id);
     await ensureRefCode(store, m);
+    await ensureTrackCode(store, m);
     const sess = await mintSession(sessStore, m.member_id, data.remember !== false);
     return json({ ok: true, member: { ...publicMember(m), payout: m.payout, ...(await referralInfo(store, m.member_id)) }, ...(sess ? { session_token: sess.token, session_expires_at: sess.expires_at } : {}) }, 200, origin);
   }
@@ -813,6 +890,7 @@ export default async (req) => {
     if (!s) return json({ ok: false, error: "session_required" }, 401, origin);
     await recordActivity(actStore, "active", s.member.member_id);
     await ensureRefCode(store, s.member);
+    await ensureTrackCode(store, s.member);
     return json({ ok: true, member: { ...publicMember(s.member), email: s.member.email, payout: s.member.payout, ...(await referralInfo(store, s.member.member_id)) }, session_expires_at: s.expires_at }, 200, origin);
   }
 
@@ -1049,14 +1127,16 @@ export default async (req) => {
       const found = email ? await store.get("email:" + email) : null;
       return json({ ok: true, existing: !!found }, 200, origin);
     }
-    const sess = await requireSession(req, sessStore, store);
-    if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
     if (!memberId) return json({ ok: false, error: "not_found" }, 404, origin);
-    if (memberId !== sess.member.member_id) return json({ ok: false, error: "session_required" }, 401, origin);
     const raw = await store.get("id:" + memberId);
     if (!raw) return json({ ok: false, error: "not_found" }, 404, origin);
     const m = JSON.parse(raw);
     await ensureRefCode(store, m);
+    await ensureTrackCode(store, m);
+    // Public fields only (publicMember) — no email, no payout method. The
+    // payload carries the member's public tracking code (Dec 11, 2026):
+    // public by design, and this route is how the MCP server translates a
+    // member ID it was handed into the tracking code its links must use.
     return json({ ok: true, member: { ...publicMember(m), ...(await referralInfo(store, m.member_id)) } }, 200, origin);
   }
 
@@ -1489,6 +1569,11 @@ export default async (req) => {
 
     const sess = await requireSession(req, sessStore, store);
     if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
+    // The body's member_id must be the session's own member (Dec 11, 2026):
+    // the member ID is a login credential, never a write key on its own.
+    if (data.member_id && (data.member_id || "").toString().trim() !== sess.member.member_id) {
+      return json({ ok: false, error: "session_required" }, 401, origin);
+    }
     const memberId = sess.member.member_id;
     const date = (data.date || "").toString().trim().slice(0, 10);
     if (!validDay(date)) return json({ ok: false, error: "invalid_date" }, 400, origin);
@@ -1503,8 +1588,15 @@ export default async (req) => {
 
   if (path === "/loyalty" && req.method === "GET") {
     const sess = await requireSession(req, sessStore, store);
-    if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
-    const memberId = sess.member.member_id;
+    const askedId = (url.searchParams.get("id") || "").trim();
+    // The check-in side effect is the sensitive part (Dec 11, 2026): a dated
+    // read records the day's check-in ONLY for the session's own member.
+    // Without a matching session this route serves the read-only loyalty
+    // view for the named member and records nothing — a bare member ID in
+    // a URL can look, but it cannot check anyone in.
+    const memberId = askedId || (sess ? sess.member.member_id : "");
+    if (!memberId) return json({ ok: false, error: "session_required" }, 401, origin);
+    const ownSession = !!sess && sess.member.member_id === memberId;
     const date = (url.searchParams.get("date") || "").trim().slice(0, 10);
     const raw = await store.get("id:" + memberId);
     if (!raw) return json({ ok: false, error: "not_found" }, 404, origin);
@@ -1513,9 +1605,10 @@ export default async (req) => {
     if (recRaw) { try { rec = JSON.parse(recRaw); } catch { rec = null; } }
     // Automatic check-in (James, Dec 9, 2026): a loyalty read carrying the
     // member's local date records that day's check-in first — showing up is
-    // checking in. Idempotent per day via applyCheckin.
+    // checking in. Idempotent per day via applyCheckin. Own session only
+    // (Dec 11, 2026) — see the note above.
     let autoCheckedIn = false;
-    if (validDay(date) && (!rec || rec.last_date !== date)) {
+    if (ownSession && validDay(date) && (!rec || rec.last_date !== date)) {
       const applied = await applyCheckin(store, memberId, date);
       rec = applied.rec;
       autoCheckedIn = !applied.already;
@@ -1527,6 +1620,11 @@ export default async (req) => {
   if (path === "/purchases" && req.method === "GET") {
     const sess = await requireSession(req, sessStore, store);
     if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
+    // Owner-only (Dec 11, 2026): a named ?id= must be the session's own
+    // member — the member ID is a login credential, not a read key, so it
+    // never authorizes this route by itself.
+    const askedId = (url.searchParams.get("id") || "").trim();
+    if (askedId && askedId !== sess.member.member_id) return json({ ok: false, error: "session_required" }, 401, origin);
     const memberId = sess.member.member_id;
     const raw = await store.get("id:" + memberId);
     if (!raw) return json({ ok: false, error: "not_found" }, 404, origin);
@@ -1695,15 +1793,22 @@ export default async (req) => {
       await recordEvent({ verified: true, credited: false, type: "install", player_id: params.player_id || null });
       return okText();
     }
-    const memberId = (params.player_id || "").toString().trim();
+    // Tracking codes (Dec 11, 2026): the wall URL now carries the member's
+    // public tracking code (dmt_…) as player_id, not the member ID. Resolve
+    // either form to the member ID before crediting — resolveSid still
+    // accepts a legacy member ID, so a wall configured before this change
+    // keeps working. Events keep the raw player_id alongside the resolved
+    // member_id, as before.
+    const rawPlayerId = (params.player_id || "").toString().trim();
     const payout = owMoney(params.payout);
-    if (!/^dm_[A-Za-z0-9]{10}$/.test(memberId) || !(payout > 0)) {
+    const memberId = rawPlayerId ? await resolveSid(store, rawPlayerId) : null;
+    if (!memberId || !(payout > 0)) {
       await recordEvent({ verified: true, credited: false, reason: "unknown_player_or_zero_payout", player_id: params.player_id || null, payout: params.payout || null });
       return okText();
     }
     const memberRaw = await store.get("id:" + memberId);
     if (!memberRaw) {
-      await recordEvent({ verified: true, credited: false, reason: "unknown_player", player_id: memberId, payout });
+      await recordEvent({ verified: true, credited: false, reason: "unknown_player", player_id: rawPlayerId, payout });
       return okText();
     }
     let memberRec = null;
@@ -1714,7 +1819,7 @@ export default async (req) => {
       // the offerwall economy entirely, so its traffic can never read as
       // self-dealing to the network. The app also hides Play & Earn for
       // blocked members (publicMember carries the flag).
-      await recordEvent({ verified: true, credited: false, reason: "offerwall_blocked", player_id: memberId, payout });
+      await recordEvent({ verified: true, credited: false, reason: "offerwall_blocked", player_id: rawPlayerId, payout });
       return okText();
     }
     const pRaw = await store.get("purchases:" + memberId);
@@ -1904,6 +2009,11 @@ export default async (req) => {
     const sess = await requireSession(req, sessStore, store);
     if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
     const memberId = sess.member.member_id;
+    // The app sends its session token on this call (authHeaders in app.html),
+    // and the body's member_id must be the session's own member (Dec 11, 2026).
+    if (data.member_id && (data.member_id || "").toString().trim() !== memberId) {
+      return json({ ok: false, error: "session_required" }, 401, origin);
+    }
     const businessId = (data.business_id || "").toString().trim().slice(0, 60);
     const amount = money2(data.amount);
     const receipt = typeof data.receipt === "string" ? data.receipt : "";
@@ -1955,6 +2065,11 @@ export default async (req) => {
   if (path === "/local/claims" && req.method === "GET") {
     const sess = await requireSession(req, sessStore, store);
     if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
+    // Owner-only (Dec 11, 2026): a named ?id= must be the session's own
+    // member — the member ID is a login credential, not a read key, so it
+    // never authorizes this route by itself.
+    const askedId = (url.searchParams.get("id") || "").trim();
+    if (askedId && askedId !== sess.member.member_id) return json({ ok: false, error: "session_required" }, 401, origin);
     const memberId = sess.member.member_id;
     const raw = await store.get("id:" + memberId);
     if (!raw) return json({ ok: false, error: "not_found" }, 404, origin);
