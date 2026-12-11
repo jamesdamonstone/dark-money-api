@@ -822,7 +822,11 @@ export default async (req) => {
 
     const joinSess = await mintSession(sessStore, memberId, data.remember !== false);
     await recordActivity(actStore, "login", memberId);
-    return json({ ok: true, member_id: memberId, existing: false, app_url: APP_BASE + "#" + memberId, ...(joinSess ? { session_token: joinSess.token, session_expires_at: joinSess.expires_at } : {}) }, 201, origin);
+    // The join response is the one place both identifiers are handed over
+    // together (Dec 11, 2026): the member ID (private credential) and the
+    // public track_code an agent needs to build links — so an agent never
+    // has to fetch the code later by putting the member ID in a URL.
+    return json({ ok: true, member_id: memberId, track_code: trackCode || null, existing: false, app_url: APP_BASE + "#" + memberId, ...(joinSess ? { session_token: joinSess.token, session_expires_at: joinSess.expires_at } : {}) }, 201, origin);
   }
 
   if (path === "/login" && req.method === "POST") {
