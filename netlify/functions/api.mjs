@@ -634,6 +634,65 @@ function referralBonus(qualifiedCount) {
 
 // Count a member's referred members, and how many of them have completed a
 // confirmed purchase (at least one purchase in confirmed or paid status).
+// Tiered bonus system (Dec 13, 2026, James's design) — a SEPARATE program
+// from standard referrals (the +0.1% share ladder in loyaltyView is never
+// touched by it). For each referred member, the referrer earns a bonus in
+// round tiers, and a tier unlocks only when Dark Money's share of that
+// member's confirmed purchases (commission minus member_share) reaches the
+// tier amount — bonuses are NEVER uncovered; there is no marketing budget
+// behind them. Records live in their own ledger at "tierbonuses:{referrer}"
+// so they never count as purchases and never enter referral qualification.
+// Creator accounts are ordinary member accounts whose record carries
+// tier_table: "creator" — the ONLY difference is the bigger ladder.
+const TIER_TABLES = { member: [1, 2, 5, 10], creator: [5, 10, 25, 50, 100] };
+function tierDueFor(table, house) {
+  let due = 0;
+  for (const t of table) if (house >= t) due = t;
+  return due;
+}
+async function loadTierBonuses(store, memberId) {
+  try {
+    const raw = await store.get("tierbonuses:" + memberId);
+    if (raw) { const p = JSON.parse(raw); if (Array.isArray(p)) return p; }
+  } catch { /* start fresh */ }
+  return [];
+}
+async function applyTierBonuses(store, referredMemberId) {
+  try {
+    const raw = await store.get("id:" + referredMemberId);
+    if (!raw) return;
+    let referred; try { referred = JSON.parse(raw); } catch { return; }
+    const referrerId = referred && referred.referred_by;
+    if (!referrerId || referrerId === referredMemberId) return;
+    const refRaw = await store.get("id:" + referrerId);
+    if (!refRaw) return;
+    let referrer; try { referrer = JSON.parse(refRaw); } catch { return; }
+    const table = TIER_TABLES[referrer.tier_table === "creator" ? "creator" : "member"];
+    const pRaw = await store.get("purchases:" + referredMemberId);
+    let purchases = [];
+    if (pRaw) { try { const p = JSON.parse(pRaw); if (Array.isArray(p)) purchases = p; } catch { purchases = []; } }
+    let house = 0;
+    for (const p of purchases) {
+      if (p && (p.status === "confirmed" || p.status === "paid")) house += Math.max(0, (p.commission || 0) - (p.member_share || 0));
+    }
+    house = Math.round(house * 100) / 100;
+    const due = tierDueFor(table, house);
+    const bonuses = await loadTierBonuses(store, referrerId);
+    let already = 0;
+    for (const b of bonuses) if (b && b.referred_member === referredMemberId) already += (b.amount || 0);
+    already = Math.round(already * 100) / 100;
+    if (due === already) return;
+    bonuses.push({
+      id: "tierbonus:" + referredMemberId + ":" + Date.now(),
+      referred_member: referredMemberId,
+      amount: Math.round((due - already) * 100) / 100,
+      house_at_award: house,
+      date: new Date().toISOString().slice(0, 10),
+    });
+    await store.set("tierbonuses:" + referrerId, JSON.stringify(bonuses));
+  } catch { /* a bonus hiccup must never break a purchase flow */ }
+}
+
 async function qualifiedReferralCount(store, memberId) {
   const listing = await store.list({ prefix: "id:" });
   const referredIds = [];
@@ -1640,11 +1699,17 @@ export default async (req) => {
     let purchases = [];
     const pRaw = await store.get("purchases:" + memberId);
     if (pRaw) { try { const parsed = JSON.parse(pRaw); if (Array.isArray(parsed)) purchases = parsed; } catch { purchases = []; } }
+    const bonusRows = (await loadTierBonuses(store, memberId)).map((b) => ({
+      id: b.id, store: "Tier bonus", date: b.date || null, sale_amount: 0,
+      commission: 0, member_share: b.amount || 0, status: "confirmed",
+      tier_bonus: true, referred_member: b.referred_member || null,
+    }));
+    const allRows = purchases.concat(bonusRows);
     const totals = { pending: 0, confirmed: 0, paid: 0 };
-    for (const p of purchases) {
+    for (const p of allRows) {
       if (totals[p.status] !== undefined) totals[p.status] = Math.round((totals[p.status] + (p.member_share || 0)) * 100) / 100;
     }
-    return json({ ok: true, member_id: memberId, purchases, totals }, 200, origin);
+    return json({ ok: true, member_id: memberId, purchases: allRows, totals }, 200, origin);
   }
 
   if (path === "/clicks" && req.method === "GET") {
@@ -1692,6 +1757,7 @@ export default async (req) => {
       };
     });
     await store.set("purchases:" + memberId, JSON.stringify(clean));
+    await applyTierBonuses(store, memberId);
     return json({ ok: true, member_id: memberId, count: clean.length }, 200, origin);
   }
 
@@ -1772,6 +1838,33 @@ export default async (req) => {
     m.offerwall_blocked = data.blocked !== false;
     await store.set("id:" + memberId, JSON.stringify(m));
     return json({ ok: true, member_id: memberId, offerwall_blocked: m.offerwall_blocked }, 200, origin);
+  }
+
+  // Creator accounts (Dec 13, 2026): an ordinary member account whose
+  // record carries tier_table "creator" — the tier ladder is the ONLY
+  // difference. Setting "member" clears the flag.
+  if (path === "/admin/tier-table" && req.method === "POST") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    let data;
+    try { data = await req.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400, origin); }
+    const memberId = (data.member_id || "").toString().trim();
+    if (!/^dm_[A-Za-z0-9]{10}$/.test(memberId)) return json({ ok: false, error: "invalid_member" }, 400, origin);
+    const table = data.tier_table === "creator" ? "creator" : "member";
+    const raw = await store.get("id:" + memberId);
+    if (!raw) return json({ ok: false, error: "invalid_member" }, 404, origin);
+    let m; try { m = JSON.parse(raw); } catch { return json({ ok: false, error: "corrupt_member" }, 500, origin); }
+    if (table === "creator") m.tier_table = "creator"; else delete m.tier_table;
+    await store.set("id:" + memberId, JSON.stringify(m));
+    return json({ ok: true, member_id: memberId, tier_table: table }, 200, origin);
+  }
+
+  if (path === "/admin/tier-bonuses" && req.method === "GET") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    const memberId = (url.searchParams.get("member_id") || "").trim();
+    if (!/^dm_[A-Za-z0-9]{10}$/.test(memberId)) return json({ ok: false, error: "invalid_member" }, 400, origin);
+    const bonuses = await loadTierBonuses(store, memberId);
+    const total = Math.round(bonuses.reduce((a, b) => a + (b.amount || 0), 0) * 100) / 100;
+    return json({ ok: true, member_id: memberId, bonuses, total }, 200, origin);
   }
 
   if (path === "/offerwall/adgem/postback" && req.method === "GET") {
@@ -1876,6 +1969,7 @@ export default async (req) => {
       goal_id: (params.goal_id || "").toString().slice(0, 40) || null,
     });
     await store.set("purchases:" + memberId, JSON.stringify(purchases));
+    await applyTierBonuses(store, memberId);
     await recordEvent({ verified: true, credited: true, member_id: memberId, payout, member_share: memberShare, share_pct: sharePct });
     return okText();
   }
@@ -1992,6 +2086,7 @@ export default async (req) => {
       if (target) {
         target.status = "reversed";
         await store.set("purchases:" + memberId, JSON.stringify(purchases));
+        await applyTierBonuses(store, memberId);
         await recordEvent({ verified: true, credited: false, reversed: true, member_id: memberId, payout, reversed_id: target.id });
       } else {
         await recordEvent({ verified: true, credited: false, reversed: false, reason: "reversal_no_match", member_id: memberId, payout });
@@ -2022,6 +2117,7 @@ export default async (req) => {
       goal_id: null,
     });
     await store.set("purchases:" + memberId, JSON.stringify(purchases));
+    await applyTierBonuses(store, memberId);
     await recordEvent({ verified: true, credited: true, member_id: memberId, payout, member_share: memberShare, share_pct: sharePct });
     return one();
   }
