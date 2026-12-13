@@ -26,6 +26,8 @@
 //   GET  /api/offerwall/adgem/postback?<macros>&verifier=<hmac>  -> 200 "OK" (AdGem v2 server postback; HMAC-verified, deduped on transaction_id, credits the member's purchases as pending — Play & Earn, Dec 9, 2026)
 //   POST /api/admin/offerwall-config {network, postback_key} header x-admin-key -> {ok} (seeds a wall's postback key into the offerwall store; keys never live in source)
 //   GET  /api/admin/offerwall-events header x-admin-key          -> {ok, count, events} (recorded wall postback events, newest first)
+//   GET  /api/offerwall/torox/postback?<params>&sig=<md5>       -> 200 "1" / "0" (Torox server postback; MD5-verified, IP-allowlisted, deduped on conversion id, credits the member's purchases as pending — Play & Earn, Dec 13, 2026)
+//   POST /api/offerwall/torox/session (member session)          -> {ok, wall_url} (server-side Torox wall session; the placement token never reaches the client)
 //   POST /api/admin/offerwall-block {member_id, blocked} header x-admin-key -> {ok, offerwall_blocked} (household lockout: the member never earns from the wall; set on Whitney's account Dec 9, 2026 at James's direction)
 //   GET  /api/local/businesses                                  -> {ok, businesses} (active local businesses, public fields)
 //   POST /api/local/claim  {member_id, business_id, amount, receipt} -> {ok, claim} (receipt = data URL photo; fingerprint blocks double-claims)
@@ -1722,7 +1724,10 @@ export default async (req) => {
     const network = (data.network || "").toString().trim().slice(0, 20);
     const postbackKey = (data.postback_key || "").toString().trim().slice(0, 200);
     if (!/^[a-z0-9_-]+$/.test(network) || !postbackKey) return json({ ok: false, error: "invalid_config" }, 400, origin);
-    await owStore.set("config:" + network, JSON.stringify({ postback_key: postbackKey, set_at: new Date().toISOString() }));
+    const cfgObj = { postback_key: postbackKey, set_at: new Date().toISOString() };
+    if (data.placement_id) cfgObj.placement_id = data.placement_id.toString().trim().slice(0, 40);
+    if (data.app_key) cfgObj.app_key = data.app_key.toString().trim().slice(0, 200);
+    await owStore.set("config:" + network, JSON.stringify(cfgObj));
     return json({ ok: true, network }, 200, origin);
   }
 
@@ -1858,6 +1863,176 @@ export default async (req) => {
     await store.set("purchases:" + memberId, JSON.stringify(purchases));
     await recordEvent({ verified: true, credited: true, member_id: memberId, payout, member_share: memberShare, share_pct: sharePct });
     return okText();
+  }
+
+  // ---------------- Torox offerwall (Play & Earn, Dec 13, 2026) ----------------
+  // Mirrors the AdGem pipeline above: verify BEFORE crediting, record every
+  // hit in the audit log, dedupe on the sender's conversion id, credit as
+  // pending at the member's current share, confirm when Torox's payment
+  // lands. Torox specifics (publisher integration guide): postbacks are GET
+  // with sig = MD5(oid + "-" + user_id + "-" + KEY), KEY = the placement's
+  // secret key (seeded via /admin/offerwall-config as postback_key, with
+  // placement_id + app_key alongside); postbacks originate only from
+  // 44.212.211.226; answer "1" on success, "0" on failure (Torox retries
+  // 5x, then emails the conversion). `amount` is virtual-currency units —
+  // NEVER credit it; `payout` is the USD revenue Torox pays us and is the
+  // commission. A reversal postback carries a negative payout under a NEW
+  // conversion id; it flips the matching pending record to reversed.
+  function md5hex(input) {
+    // Compact public-domain-style MD5 (RSA Data Security algorithm), needed
+    // because WebCrypto has no MD5. Operates on the UTF-8 bytes of input.
+    const S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+    const K = [];
+    for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296);
+    const bytes = [...new TextEncoder().encode(input)];
+    const bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let i = 0; i < 8; i++) bytes.push(Math.floor(bitLen / Math.pow(2, 8 * i)) % 256);
+    let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    const rotl = (x, c) => ((x << c) | (x >>> (32 - c))) >>> 0;
+    for (let off = 0; off < bytes.length; off += 64) {
+      const M = [];
+      for (let j = 0; j < 16; j++) M[j] = (bytes[off + j * 4] | (bytes[off + j * 4 + 1] << 8) | (bytes[off + j * 4 + 2] << 16) | (bytes[off + j * 4 + 3] << 24)) >>> 0;
+      let A = a0, B = b0, C = c0, D = d0;
+      for (let i = 0; i < 64; i++) {
+        let F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        const tmp = D; D = C; C = B;
+        B = (B + rotl((A + F + K[i] + M[g]) >>> 0, S[i])) >>> 0;
+        A = tmp;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    const le = (n) => [0, 8, 16, 24].map((s) => ((n >>> s) & 0xff).toString(16).padStart(2, "0")).join("");
+    return le(a0) + le(b0) + le(c0) + le(d0);
+  }
+
+  if (path === "/offerwall/torox/postback" && req.method === "GET") {
+    const one = () => new Response("1", { status: 200, headers: { "content-type": "text/plain" } });
+    const zero = () => new Response("0", { status: 200, headers: { "content-type": "text/plain" } });
+    const params = {};
+    for (const [k, v] of url.searchParams.entries()) params[k] = v;
+    const txId = (params.id || "").toString().trim().slice(0, 80);
+    if (!txId) return zero();
+    const eventKey = "event:torox:" + txId;
+    const priorRaw = await owStore.get(eventKey);
+    if (priorRaw) {
+      try { if (JSON.parse(priorRaw).credited || JSON.parse(priorRaw).reversed) return one(); } catch { /* reprocess */ }
+    }
+    const recordEvent = async (ev) => {
+      if (priorRaw) return;
+      await owStore.set(eventKey, JSON.stringify({ network: "torox", transaction_id: txId, received_at: new Date().toISOString(), ...ev }));
+    };
+    const clientIp = (req.headers.get("x-nf-client-connection-ip") || "").trim();
+    if (clientIp && clientIp !== "44.212.211.226") {
+      await recordEvent({ verified: false, credited: false, reason: "ip_not_allowlisted", ip: clientIp, user_id: params.user_id || null });
+      return zero();
+    }
+    let cfg = null;
+    const cfgRaw = await owStore.get("config:torox");
+    if (cfgRaw) { try { cfg = JSON.parse(cfgRaw); } catch { cfg = null; } }
+    const secretKey = (cfg && cfg.postback_key) || "";
+    if (!secretKey) {
+      await recordEvent({ verified: false, credited: false, reason: "no_key_configured", user_id: params.user_id || null, payout: params.payout || null });
+      return one();
+    }
+    const oid = (params.oid || "").toString().trim();
+    const rawUserId = (params.user_id || "").toString().trim();
+    const sig = (params.sig || "").toString().trim().toLowerCase();
+    const expected = md5hex(oid + "-" + rawUserId + "-" + secretKey);
+    if (!sig || !timingSafeEq(expected, sig)) {
+      await recordEvent({ verified: false, credited: false, reason: "bad_sig", user_id: params.user_id || null, payout: params.payout || null });
+      return zero();
+    }
+    // Verified from here on.
+    const payout = owMoney(params.payout);
+    const memberId = rawUserId ? await resolveSid(store, rawUserId) : null;
+    if (!memberId || !Number.isFinite(payout) || payout === 0) {
+      await recordEvent({ verified: true, credited: false, reason: "unknown_player_or_zero_payout", user_id: rawUserId, payout: params.payout || null });
+      return one();
+    }
+    const memberRaw = await store.get("id:" + memberId);
+    if (!memberRaw) {
+      await recordEvent({ verified: true, credited: false, reason: "unknown_player", user_id: rawUserId, payout });
+      return one();
+    }
+    let memberRec = null;
+    try { memberRec = JSON.parse(memberRaw); } catch { memberRec = null; }
+    if (memberRec && memberRec.offerwall_blocked) {
+      await recordEvent({ verified: true, credited: false, reason: "offerwall_blocked", user_id: rawUserId, payout });
+      return one();
+    }
+    const pRaw = await store.get("purchases:" + memberId);
+    let purchases = [];
+    if (pRaw) { try { const parsed = JSON.parse(pRaw); if (Array.isArray(parsed)) purchases = parsed; } catch { purchases = []; } }
+    const todayStr = new Date().toISOString().slice(0, 10);
+    if (payout < 0) {
+      // Reversal: flip the matching still-pending Torox record (same offer,
+      // same commission magnitude) to reversed; the clawback rule applies.
+      const target = purchases.find((p) => p && p.source === "torox" && p.status === "pending" && (p.campaign_id || "") === oid && Math.abs((p.commission || 0) + payout) < 0.005);
+      if (target) {
+        target.status = "reversed";
+        await store.set("purchases:" + memberId, JSON.stringify(purchases));
+        await recordEvent({ verified: true, credited: false, reversed: true, member_id: memberId, payout, reversed_id: target.id });
+      } else {
+        await recordEvent({ verified: true, credited: false, reversed: false, reason: "reversal_no_match", member_id: memberId, payout });
+      }
+      return one();
+    }
+    const recId = "torox:" + txId;
+    if (purchases.some((p) => p && p.id === recId)) {
+      await recordEvent({ verified: true, credited: true, duplicate: true, member_id: memberId, payout });
+      return one();
+    }
+    let loyRec = null;
+    const loyRaw = await store.get("loyalty:" + memberId);
+    if (loyRaw) { try { loyRec = JSON.parse(loyRaw); } catch { loyRec = null; } }
+    const rq = await qualifiedReferralCount(store, memberId);
+    const sharePct = loyaltyView(loyRec, todayStr, rq.qualified, rq.total).share_pct;
+    const memberShare = Math.min(Math.round(payout * sharePct) / 100, payout);
+    purchases.push({
+      id: recId,
+      store: "Play & Earn — Torox",
+      date: todayStr,
+      sale_amount: 0,
+      commission: payout,
+      member_share: memberShare,
+      status: "pending",
+      source: "torox",
+      campaign_id: oid.slice(0, 40) || null,
+      goal_id: null,
+    });
+    await store.set("purchases:" + memberId, JSON.stringify(purchases));
+    await recordEvent({ verified: true, credited: true, member_id: memberId, payout, member_share: memberShare, share_pct: sharePct });
+    return one();
+  }
+
+  if (path === "/offerwall/torox/session" && req.method === "POST") {
+    const sess = await requireSession(req, sessStore, store);
+    if (!sess) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    const m = sess.member;
+    if (m.offerwall_blocked) return json({ ok: false, error: "offerwall_blocked" }, 403, origin);
+    let cfg = null;
+    const cfgRaw = await owStore.get("config:torox");
+    if (cfgRaw) { try { cfg = JSON.parse(cfgRaw); } catch { cfg = null; } }
+    if (!cfg || !cfg.placement_id || !cfg.app_key) return json({ ok: false, error: "not_configured" }, 503, origin);
+    const uid = (m.track_code || m.member_id || "").toString();
+    let wallUrl = null;
+    try {
+      const resp = await fetch("https://api.wall.torox.io/partner/session?placement_id=" + encodeURIComponent(cfg.placement_id) + "&token=" + encodeURIComponent(cfg.app_key), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ player: { uid } }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (data && data.ok && typeof data.wall_url === "string") wallUrl = data.wall_url;
+    } catch { wallUrl = null; }
+    if (!wallUrl) return json({ ok: false, error: "torox_session_failed" }, 502, origin);
+    return json({ ok: true, wall_url: wallUrl }, 200, origin);
   }
 
   // ---------------- Local (brick-and-mortar) ----------------
