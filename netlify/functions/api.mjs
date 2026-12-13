@@ -51,6 +51,7 @@
 //   GET  /api/reset?token=                                        -> HTML reset form
 //   GET  /api/admin/mail-jobs / POST /api/admin/mail-jobs-sent    -> pending outgoing mail for the owner's mail watch
 //   POST /api/click         {store, kind} (session)               -> {ok} (store-tap logging from the app; fire-and-forget)
+//   GET  /api/clicks        (session)                             -> {ok, clicks:[{store, kind, ts}]} (the member's own recent store taps, last 14 days)
 //   GET  /api/admin/activity?days=N  header x-admin-key           -> {ok, days, streaks, referrals, unverified, balances, member_labels} (per-day joins/check-ins/logins/actives/clicks, live + top streaks, top referrers, unverified members, money owed; days are America/Chicago)
 //   GET  /api/admin/export  header x-admin-key                    -> full raw dump of members + local stores (backup format 2)
 //   POST /api/admin/import  {stores} header x-admin-key           -> write an export back (restore; passwords survive)
@@ -1644,6 +1645,20 @@ export default async (req) => {
       if (totals[p.status] !== undefined) totals[p.status] = Math.round((totals[p.status] + (p.member_share || 0)) * 100) / 100;
     }
     return json({ ok: true, member_id: memberId, purchases, totals }, 200, origin);
+  }
+
+  if (path === "/clicks" && req.method === "GET") {
+    const sess = await requireSession(req, sessStore, store);
+    if (!sess) return json({ ok: false, error: "session_required" }, 401, origin);
+    const memberId = sess.member.member_id;
+    const out = [];
+    for (let i = 0; i < 14; i++) {
+      const day = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date(Date.now() - i * 86400000));
+      const rec = await loadActDay(actStore, day);
+      for (const c of rec.clicks) if (c && c.m === memberId) out.push({ store: c.s || "", kind: c.k || "open", ts: c.ts || 0 });
+    }
+    out.sort((a, b) => b.ts - a.ts);
+    return json({ ok: true, member_id: memberId, clicks: out.slice(0, 50) }, 200, origin);
   }
 
   if (path === "/admin/purchases" && req.method === "POST") {
