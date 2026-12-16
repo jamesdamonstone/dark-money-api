@@ -2008,7 +2008,7 @@ export default async (req) => {
     let data;
     try { data = await req.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400, origin); }
     const network = (data.network || "").toString().trim().toLowerCase();
-    const token = (data.token || "").toString().trim().slice(0, 500);
+    const token = (data.token || "").toString().trim().slice(0, 2000);
     if (!["awin", "cj"].includes(network) || !token) return json({ ok: false, error: "invalid_config" }, 400, origin);
     await feedStore.set("config:" + network, JSON.stringify({ token, set_at: new Date().toISOString() }));
     return json({ ok: true, network }, 200, origin);
