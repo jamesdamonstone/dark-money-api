@@ -25,6 +25,10 @@
 //   POST /api/admin/purchases {member_id, purchases[]} header x-admin-key -> {ok, count} (replaces the member's purchase snapshot; fed by ledger reconciliation)
 //   GET  /api/offerwall/adgem/postback?<macros>&verifier=<hmac>  -> 200 "OK" (AdGem v2 server postback; HMAC-verified, deduped on transaction_id, credits the member's purchases as pending — Play & Earn, Dec 9, 2026)
 //   POST /api/admin/offerwall-config {network, postback_key} header x-admin-key -> {ok} (seeds a wall's postback key into the offerwall store; keys never live in source)
+//   POST /api/admin/network-config {network: "awin"|"cj", token} header x-admin-key -> {ok, network} (seeds a network API token into the "networkfeed" Blobs store; token values are never returned by any route or logged)
+//   GET  /api/admin/network-config  header x-admin-key         -> {ok, networks:[{network, configured, set_at}]} (which networks have a token set — never values)
+//   POST /api/admin/commission-sync header x-admin-key         -> {ok, run} (runs the Awin/CJ commission-feed sync once and returns the run summary)
+//   GET  /api/admin/commission-sync-runs header x-admin-key    -> {ok, count, runs} (latest commission-sync run records from the networkfeed store, newest first)
 //   GET  /api/admin/offerwall-events header x-admin-key          -> {ok, count, events} (recorded wall postback events, newest first)
 //   GET  /api/offerwall/torox/postback?<params>&sig=<md5>       -> 200 "1" / "0" (Torox server postback; MD5-verified, IP-allowlisted, deduped on conversion id, credits the member's purchases as pending — Play & Earn, Dec 13, 2026)
 //   POST /api/offerwall/torox/session (member session)          -> {ok, wall_url} (server-side Torox wall session; the placement token never reaches the client)
@@ -81,6 +85,7 @@
 // Member IDs: "dm_" + 10 chars (same format as the local link service).
 // Balances are NOT stored here in v1 — the local ledger stays the money source of truth.
 import { getStore } from "@netlify/blobs";
+import { nfMoney, normalizeAwinTx, normalizeCjRecord, mergePurchaseRows } from "./networkfeed.mjs";
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
 const APP_BASE = "https://darkmoney.strangefawkes.com/app.html";
@@ -755,6 +760,184 @@ function loyaltyView(rec, todayStr, qualifiedReferrals, totalReferrals) {
     checked_today: !!todayStr && rec.last_date === todayStr,
     recent_days, ...refFields,
   };
+}
+
+// ---------------- Affiliate network commission feed (Dec 16, 2026) ----------------
+// Pulls real transactions from Awin + CJ on a schedule (and on demand via
+// POST /admin/commission-sync) and credits members through the same
+// money-in pattern as the offerwall postbacks: the network's own API is
+// the verification (Bearer token, seeded via /admin/network-config into
+// the "networkfeed" Blobs store — never in source, never logged), every
+// run is audit-logged as a run record in that store, dedupe is on the
+// NETWORK's transaction id (row id "awin_<transactionId>" /
+// "cj_<commissionId>"), rows credit as pending at the member's current
+// loyalty share and only reach confirmed on the network's own
+// approved/closed-equivalent status. Rows MERGE into the member's
+// purchases:<memberId> array (mergePurchaseRows) — the snapshot is
+// never replaced, so offerwall/manual/local rows survive. Pure helpers
+// (status mapping, normalization, merge) live in ./networkfeed.mjs.
+const AWIN_PUBLISHER_ID = "3161005";
+const CJ_PUBLISHER_CID = "8132017";
+const FEED_WINDOW_DAYS = 90;
+
+async function feedSharePct(membersStore, memberId) {
+  let loyRec = null;
+  const loyRaw = await membersStore.get("loyalty:" + memberId);
+  if (loyRaw) { try { loyRec = JSON.parse(loyRaw); } catch { loyRec = null; } }
+  const rq = await qualifiedReferralCount(membersStore, memberId);
+  const todayStr = new Date().toISOString().slice(0, 10);
+  return loyaltyView(loyRec, todayStr, rq.qualified, rq.total).share_pct;
+}
+
+async function fetchAwinTransactions(token, warnings) {
+  const byId = new Map();
+  const now = Date.now();
+  const fmt = (t) => new Date(t).toISOString().slice(0, 19);
+  // (a) Legacy transactions list — where tracked sales live. Max
+  // 31-day range per call, so the 90-day window goes in 30-day chunks.
+  for (let back = FEED_WINDOW_DAYS; back > 0; back -= 30) {
+    const start = fmt(now - back * 86400000);
+    const end = fmt(now - (back - 30) * 86400000 > now ? now : now - (back - 30) * 86400000);
+    const u = "https://api.awin.com/publishers/" + AWIN_PUBLISHER_ID + "/transactions/?startDate=" + encodeURIComponent(start) + "&endDate=" + encodeURIComponent(end) + "&timezone=UTC&dateType=transaction";
+    const resp = await fetch(u, { headers: { Authorization: "Bearer " + token, Accept: "application/json" } });
+    if (!resp.ok) throw new Error("awin_transactions_http_" + resp.status);
+    const data = await resp.json().catch(() => null);
+    if (!Array.isArray(data)) throw new Error("awin_transactions_bad_shape");
+    for (const tx of data) { const n = normalizeAwinTx(tx); if (n) byId.set(n.id, n); }
+  }
+  // (b) New public API transaction-queries (the endpoint named in the
+  // build brief) — these are publisher enquiries, not the transaction
+  // list (see networkfeed.mjs header). Enquiries that have linked to a
+  // real transaction normalize to that transaction's row id and dedupe
+  // against (a); the rest are skipped by the normalizer. A failure here
+  // must not lose (a)'s results, so it degrades to a warning.
+  try {
+    let pageToken = null;
+    for (let page = 0; page < 20; page++) {
+      const gte = new Date(now - FEED_WINDOW_DAYS * 86400000).toISOString();
+      const lt = new Date(now).toISOString();
+      let u = "https://api.awin.com/public/v1/publishers/" + AWIN_PUBLISHER_ID + "/transaction-queries?transactionDateGte=" + encodeURIComponent(gte) + "&transactionDateLt=" + encodeURIComponent(lt) + "&limit=100";
+      if (pageToken) u += "&pageToken=" + encodeURIComponent(pageToken);
+      const resp = await fetch(u, { headers: { Authorization: "Bearer " + token, Accept: "application/json" } });
+      if (!resp.ok) throw new Error("awin_queries_http_" + resp.status);
+      const data = await resp.json().catch(() => null);
+      const results = data && Array.isArray(data.results) ? data.results : [];
+      for (const tx of results) { const n = normalizeAwinTx(tx); if (n) byId.set(n.id, n); }
+      pageToken = data && typeof data.nextPageToken === "string" && data.nextPageToken ? data.nextPageToken : null;
+      if (!pageToken) break;
+    }
+  } catch (e) {
+    warnings.push("awin_transaction_queries: " + (e && e.message ? e.message : "error"));
+  }
+  return [...byId.values()];
+}
+
+async function fetchCjCommissions(token) {
+  const out = [];
+  const now = Date.now();
+  // CJ caps one query at 31 days; page the 90-day window in 30-day
+  // chunks by event date, and page inside each chunk on
+  // sinceCommissionId until payloadComplete (max 10,000 per call).
+  for (let back = FEED_WINDOW_DAYS; back > 0; back -= 30) {
+    const since = new Date(now - back * 86400000).toISOString();
+    const before = new Date(now - (back - 30) * 86400000 > now ? now : now - (back - 30) * 86400000).toISOString();
+    let cursor = null;
+    for (let page = 0; page < 50; page++) {
+      const cursorArg = cursor ? ', sinceCommissionId: "' + cursor + '"' : "";
+      const query = "{ publisherCommissions(forPublishers: [\"" + CJ_PUBLISHER_CID + "\"], sinceEventDate: \"" + since + "\", beforeEventDate: \"" + before + "\"" + cursorArg + ") { count maxCommissionId payloadComplete records { commissionId advertiserId advertiserName actionStatus validationStatus original eventDate postingDate saleAmountUsd pubCommissionAmountUsd shopperId sid } } }";
+      const resp = await fetch("https://commissions.api.cj.com/query", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json" },
+        body: query,
+      });
+      if (!resp.ok) throw new Error("cj_http_" + resp.status);
+      const data = await resp.json().catch(() => null);
+      if (data && Array.isArray(data.errors) && data.errors.length) throw new Error("cj_graphql_error");
+      const pc = data && data.data && data.data.publisherCommissions;
+      if (!pc || !Array.isArray(pc.records)) throw new Error("cj_bad_shape");
+      for (const rec of pc.records) { const n = normalizeCjRecord(rec); if (n) out.push(n); }
+      if (pc.payloadComplete || !pc.maxCommissionId) break;
+      cursor = String(pc.maxCommissionId);
+    }
+  }
+  return out;
+}
+
+// Run one commission sync across both networks. Each network is
+// isolated: an error in one is recorded in its run counts and never
+// aborts the other. Returns (and audit-logs) the run summary. Shared
+// by POST /admin/commission-sync and the daily scheduled function
+// (netlify/functions/commission-sync.mjs), which calls it directly —
+// tokens come from the networkfeed store, no admin key / HTTP needed.
+export async function runCommissionSyncShared() {
+  const membersStore = getStore({ name: "members", consistency: "strong" });
+  const feedStore = getStore({ name: "networkfeed", consistency: "strong" });
+  const startedAt = new Date().toISOString();
+  const run = { started_at: startedAt, finished_at: null, networks: {} };
+  for (const network of ["awin", "cj"]) {
+    const counts = { configured: false, fetched: 0, credited_new: 0, updated: 0, skipped_unattributed: 0, errors: 0, warnings: [] };
+    run.networks[network] = counts;
+    try {
+      let token = "";
+      const cfgRaw = await feedStore.get("config:" + network);
+      if (cfgRaw) { try { token = JSON.parse(cfgRaw).token || ""; } catch { token = ""; } }
+      if (!token) { counts.warnings.push("no_token_configured"); continue; }
+      counts.configured = true;
+      const txs = network === "awin" ? await fetchAwinTransactions(token, counts.warnings) : await fetchCjCommissions(token);
+      counts.fetched = txs.length;
+      const byMember = new Map();
+      for (const tx of txs) {
+        const memberId = tx.sid ? await resolveSid(membersStore, tx.sid) : null;
+        if (!memberId) { counts.skipped_unattributed++; continue; }
+        if (!byMember.has(memberId)) byMember.set(memberId, []);
+        byMember.get(memberId).push(tx);
+      }
+      for (const [memberId, rows] of byMember) {
+        let purchases = [];
+        const pRaw = await membersStore.get("purchases:" + memberId);
+        if (pRaw) { try { const parsed = JSON.parse(pRaw); if (Array.isArray(parsed)) purchases = parsed; } catch { purchases = []; } }
+        let sharePct = null;
+        let changed = false;
+        for (const tx of rows) {
+          if (sharePct === null) sharePct = await feedSharePct(membersStore, memberId);
+          const row = {
+            id: tx.id,
+            store: (tx.storeName || (network === "awin" ? "Awin" : "CJ") + " advertiser " + (tx.advertiserId || "")).trim().slice(0, 120),
+            date: validDay(tx.date) ? tx.date : null,
+            sale_amount: nfMoney(tx.sale),
+            commission: nfMoney(tx.commission),
+            // Member share = current loyalty share of the commission,
+            // hard-capped at the commission (same rule as the
+            // offerwall postback paths). An existing row whose
+            // commission has not moved keeps its original share — a
+            // later streak change must not rewrite credited amounts.
+            member_share: 0,
+            status: tx.status,
+            source: network,
+            advertiser_id: tx.advertiserId,
+          };
+          const existing = purchases.find((p) => p && p.id === row.id);
+          row.member_share = existing && nfMoney(existing.commission) === row.commission
+            ? nfMoney(existing.member_share)
+            : Math.min(Math.round(row.commission * sharePct) / 100, row.commission);
+          const merged = mergePurchaseRows(purchases, row);
+          purchases = merged.rows;
+          if (merged.action === "new") { counts.credited_new++; changed = true; }
+          else if (merged.action === "updated") { counts.updated++; changed = true; }
+        }
+        if (changed) {
+          await membersStore.set("purchases:" + memberId, JSON.stringify(purchases));
+          await applyTierBonuses(membersStore, memberId);
+        }
+      }
+    } catch (e) {
+      counts.errors++;
+      counts.warnings.push("sync_error: " + (e && e.message ? String(e.message).slice(0, 120) : "unknown"));
+    }
+  }
+  run.finished_at = new Date().toISOString();
+  try { await feedStore.set("run:" + startedAt, JSON.stringify(run)); } catch { /* audit write must not fail the sync */ }
+  return run;
 }
 
 export default async (req) => {
@@ -1810,6 +1993,59 @@ export default async (req) => {
     if (data.app_key) cfgObj.app_key = data.app_key.toString().trim().slice(0, 200);
     await owStore.set("config:" + network, JSON.stringify(cfgObj));
     return json({ ok: true, network }, 200, origin);
+  }
+
+  // ---------------- Affiliate network commission feed (Dec 16, 2026) ----------------
+  // Tokens for the Awin/CJ APIs live in the "networkfeed" Blobs store,
+  // seeded here — the same secret-seeding pattern as offerwall-config.
+  // Token values are write-only: no route returns them, nothing logs
+  // them. The sync itself lives at module scope (runCommissionSyncShared)
+  // so the daily scheduled function shares it.
+  const feedStore = getStore({ name: "networkfeed", consistency: "strong" });
+
+  if (path === "/admin/network-config" && req.method === "POST") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    let data;
+    try { data = await req.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400, origin); }
+    const network = (data.network || "").toString().trim().toLowerCase();
+    const token = (data.token || "").toString().trim().slice(0, 500);
+    if (!["awin", "cj"].includes(network) || !token) return json({ ok: false, error: "invalid_config" }, 400, origin);
+    await feedStore.set("config:" + network, JSON.stringify({ token, set_at: new Date().toISOString() }));
+    return json({ ok: true, network }, 200, origin);
+  }
+
+  if (path === "/admin/network-config" && req.method === "GET") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    const networks = [];
+    for (const network of ["awin", "cj"]) {
+      let configured = false;
+      let setAt = null;
+      const cfgRaw = await feedStore.get("config:" + network);
+      if (cfgRaw) {
+        try { const cfg = JSON.parse(cfgRaw); configured = !!cfg.token; setAt = cfg.set_at || null; } catch { configured = false; }
+      }
+      networks.push({ network, configured, set_at: setAt });
+    }
+    return json({ ok: true, networks }, 200, origin);
+  }
+
+  if (path === "/admin/commission-sync" && req.method === "POST") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    const run = await runCommissionSyncShared();
+    return json({ ok: true, run }, 200, origin);
+  }
+
+  if (path === "/admin/commission-sync-runs" && req.method === "GET") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    const listing = await feedStore.list({ prefix: "run:" });
+    const runs = [];
+    for (const blob of listing.blobs) {
+      const rawRun = await feedStore.get(blob.key);
+      if (!rawRun) continue;
+      try { runs.push(JSON.parse(rawRun)); } catch { /* skip corrupt record */ }
+    }
+    runs.sort((a, b) => (b.started_at || "").localeCompare(a.started_at || ""));
+    return json({ ok: true, count: runs.length, runs: runs.slice(0, 20) }, 200, origin);
   }
 
   if (path === "/admin/offerwall-events" && req.method === "GET") {
