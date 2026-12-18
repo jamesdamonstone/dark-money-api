@@ -42,6 +42,8 @@
 //   GET  /api/admin/local-receipt?id=lc_xxx  header x-admin-key -> {ok, receipt} (the claim's receipt photo data URL)
 //   POST /api/admin/local-claim-decide {claim_id, decision} header x-admin-key -> {ok, claim} (approve credits the member's purchases as confirmed)
 //   GET  /api/health                                            -> {ok:true}
+//   GET  /api/founding                                          -> {ok, total, taken, left} (founding slots: first 25 accounts to earn a confirmed commission, 1 per account, test accounts excluded)
+//   POST /api/admin/test-flag {member_id, is_test} header x-admin-key -> {ok, is_test} (flags a house test account; test accounts never consume founding slots)
 //   --- Redesign (Nov 25, 2026): sessions + account self-service. Member routes
 //   below the line take the session token as Authorization: Bearer; the member
 //   ID alone is no longer a credential anywhere it can be avoided.
@@ -789,6 +791,35 @@ async function feedSharePct(membersStore, memberId) {
   return loyaltyView(loyRec, todayStr, rq.qualified, rq.total).share_pct;
 }
 
+// Founding offer (James, Dec 18, 2026): the first 25 ACCOUNTS to earn a
+// confirmed commission get 100% of that commission — one slot per account,
+// counted in the order commissions confirm (the published terms). A slot
+// is used once an account has any purchase at confirmed/paid. Test
+// accounts (is_test on the member record, set via POST /admin/test-flag)
+// never consume a slot.
+const FOUNDING_TOTAL = 25;
+
+async function countFoundingTaken(membersStore) {
+  const taken = new Set();
+  const listing = await membersStore.list({ prefix: "purchases:" });
+  for (const blob of listing.blobs) {
+    const memberId = blob.key.slice("purchases:".length);
+    const rawP = await membersStore.get(blob.key);
+    if (!rawP) continue;
+    let purchases;
+    try { purchases = JSON.parse(rawP); } catch { continue; }
+    if (!Array.isArray(purchases)) continue;
+    if (!purchases.some((p) => p && (p.status === "confirmed" || p.status === "paid"))) continue;
+    const rawM = await membersStore.get("id:" + memberId);
+    if (!rawM) continue;
+    let m;
+    try { m = JSON.parse(rawM); } catch { continue; }
+    if (m.is_test) continue;
+    taken.add(memberId);
+  }
+  return Math.min(taken.size, FOUNDING_TOTAL);
+}
+
 async function fetchAwinTransactions(token, warnings) {
   const byId = new Map();
   const now = Date.now();
@@ -947,6 +978,12 @@ export default async (req) => {
 
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(origin) });
   if (path === "/health") return json({ ok: true, service: "dark-money-join" }, 200, origin);
+
+  if (path === "/founding" && req.method === "GET") {
+    const fStore = getStore({ name: "members", consistency: "strong" });
+    const taken = await countFoundingTaken(fStore);
+    return json({ ok: true, total: FOUNDING_TOTAL, taken, left: FOUNDING_TOTAL - taken }, 200, origin);
+  }
 
   const store = getStore({ name: "members", consistency: "strong" });
   const secStore = getStore({ name: "security", consistency: "strong" });
@@ -2092,6 +2129,24 @@ export default async (req) => {
     if (table === "creator") m.tier_table = "creator"; else delete m.tier_table;
     await store.set("id:" + memberId, JSON.stringify(m));
     return json({ ok: true, member_id: memberId, tier_table: table }, 200, origin);
+  }
+
+  // Test accounts (Dec 18, 2026): house test accounts stay in the registry
+  // but carry is_test on the member record — they never consume a founding
+  // slot (see countFoundingTaken), and member counts reported to James
+  // exclude them.
+  if (path === "/admin/test-flag" && req.method === "POST") {
+    if (!owIsAdmin()) return json({ ok: false, error: "unauthorized" }, 401, origin);
+    let data;
+    try { data = await req.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400, origin); }
+    const memberId = (data.member_id || "").toString().trim();
+    if (!/^dm_[A-Za-z0-9]{10}$/.test(memberId)) return json({ ok: false, error: "invalid_member" }, 400, origin);
+    const raw = await store.get("id:" + memberId);
+    if (!raw) return json({ ok: false, error: "invalid_member" }, 404, origin);
+    let m; try { m = JSON.parse(raw); } catch { return json({ ok: false, error: "corrupt_member" }, 500, origin); }
+    if (data.is_test === false) delete m.is_test; else m.is_test = true;
+    await store.set("id:" + memberId, JSON.stringify(m));
+    return json({ ok: true, member_id: memberId, is_test: !!m.is_test }, 200, origin);
   }
 
   if (path === "/admin/tier-bonuses" && req.method === "GET") {
