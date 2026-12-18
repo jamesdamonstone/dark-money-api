@@ -799,8 +799,14 @@ async function feedSharePct(membersStore, memberId) {
 // never consume a slot.
 const FOUNDING_TOTAL = 25;
 
-async function countFoundingTaken(membersStore) {
-  const taken = new Set();
+// Every non-test account holding at least one confirmed/paid purchase,
+// with the date of its earliest confirmed purchase, sorted into founding
+// order: earliest confirmed purchase first (transaction date; a row with
+// no date sorts last), ties broken by member join order. The founding
+// set is the first FOUNDING_TOTAL of these. Derived from live purchase
+// data on every call — there is no separate founding registry to drift.
+async function foundingCandidates(membersStore) {
+  const cands = [];
   const listing = await membersStore.list({ prefix: "purchases:" });
   for (const blob of listing.blobs) {
     const memberId = blob.key.slice("purchases:".length);
@@ -809,15 +815,92 @@ async function countFoundingTaken(membersStore) {
     let purchases;
     try { purchases = JSON.parse(rawP); } catch { continue; }
     if (!Array.isArray(purchases)) continue;
-    if (!purchases.some((p) => p && (p.status === "confirmed" || p.status === "paid"))) continue;
+    let earliest = null;
+    for (const p of purchases) {
+      if (p && (p.status === "confirmed" || p.status === "paid")) {
+        const d = typeof p.date === "string" && p.date ? p.date : "9999-12-31";
+        if (earliest === null || d < earliest) earliest = d;
+      }
+    }
+    if (earliest === null) continue;
     const rawM = await membersStore.get("id:" + memberId);
     if (!rawM) continue;
     let m;
     try { m = JSON.parse(rawM); } catch { continue; }
     if (m.is_test) continue;
-    taken.add(memberId);
+    cands.push({ member_id: memberId, earliest, joined_at: m.joined_at || "" });
   }
-  return Math.min(taken.size, FOUNDING_TOTAL);
+  const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  cands.sort((a, b) => cmpStr(a.earliest, b.earliest) || cmpStr(a.joined_at, b.joined_at) || cmpStr(a.member_id, b.member_id));
+  return cands;
+}
+
+async function countFoundingTaken(membersStore) {
+  return Math.min((await foundingCandidates(membersStore)).length, FOUNDING_TOTAL);
+}
+
+async function foundingSet(membersStore) {
+  return new Set((await foundingCandidates(membersStore)).slice(0, FOUNDING_TOTAL).map((c) => c.member_id));
+}
+
+// Founding enforcement (Dec 18, 2026): runs after every purchase write
+// for a member, BEFORE applyTierBonuses so tier bonuses are computed on
+// post-founding house share (a founding row contributes $0 of house
+// share — bonuses stay covered). If the member is in the founding set,
+// their earliest confirmed/paid row is flagged `founding: true` and its
+// member_share is raised to the full commission; the share the row
+// carried before is kept on the row as `founding_prev_share`, so the
+// adjustment is exactly reversible. If the member is not in the set
+// (test accounts never are; a member whose founding row reversed drops
+// out), any founding flag they hold is removed and the stored
+// pre-founding share restored (capped at the row's commission). Because
+// the set is re-derived from live data on every call, reversals and
+// backdated rows self-correct on the member's next purchase write.
+async function applyFounding(store, memberId) {
+  try {
+    const set = await foundingSet(store);
+    const pRaw = await store.get("purchases:" + memberId);
+    if (!pRaw) return;
+    let purchases;
+    try { purchases = JSON.parse(pRaw); } catch { return; }
+    if (!Array.isArray(purchases)) return;
+    const dateKey = (p) => (typeof p.date === "string" && p.date ? p.date : "9999-12-31");
+    let target = null;
+    if (set.has(memberId)) {
+      for (const p of purchases) {
+        if (!p || (p.status !== "confirmed" && p.status !== "paid")) continue;
+        if (!target || dateKey(p) < dateKey(target)) target = p;
+      }
+    }
+    let changed = false;
+    for (const p of purchases) {
+      if (!p) continue;
+      if (p === target) {
+        const commission = nfMoney(p.commission);
+        if (!p.founding) {
+          p.founding_prev_share = nfMoney(p.member_share);
+          p.founding = true;
+          changed = true;
+        } else if (nfMoney(p.member_share) !== commission && typeof p.founding_prev_share === "number" && nfMoney(p.member_share) !== nfMoney(p.founding_prev_share)) {
+          // The share moved under an existing flag (the commission sync
+          // recomputes it when a row's commission changes): the current
+          // share is the fresh non-founding share — remember it before
+          // re-raising to the full commission.
+          p.founding_prev_share = nfMoney(p.member_share);
+          changed = true;
+        }
+        if (nfMoney(p.member_share) !== commission) { p.member_share = commission; changed = true; }
+      } else if (p.founding) {
+        delete p.founding;
+        if (typeof p.founding_prev_share === "number") {
+          p.member_share = Math.min(nfMoney(p.founding_prev_share), nfMoney(p.commission));
+          delete p.founding_prev_share;
+        }
+        changed = true;
+      }
+    }
+    if (changed) await store.set("purchases:" + memberId, JSON.stringify(purchases));
+  } catch { /* a founding hiccup must never break a purchase flow */ }
 }
 
 async function fetchAwinTransactions(token, warnings) {
@@ -958,6 +1041,7 @@ export async function runCommissionSyncShared() {
         }
         if (changed) {
           await membersStore.set("purchases:" + memberId, JSON.stringify(purchases));
+          await applyFounding(membersStore, memberId);
           await applyTierBonuses(membersStore, memberId);
         }
       }
@@ -1977,6 +2061,7 @@ export default async (req) => {
       };
     });
     await store.set("purchases:" + memberId, JSON.stringify(clean));
+    await applyFounding(store, memberId);
     await applyTierBonuses(store, memberId);
     return json({ ok: true, member_id: memberId, count: clean.length }, 200, origin);
   }
@@ -2260,6 +2345,7 @@ export default async (req) => {
       goal_id: (params.goal_id || "").toString().slice(0, 40) || null,
     });
     await store.set("purchases:" + memberId, JSON.stringify(purchases));
+    await applyFounding(store, memberId);
     await applyTierBonuses(store, memberId);
     await recordEvent({ verified: true, credited: true, member_id: memberId, payout, member_share: memberShare, share_pct: sharePct });
     return okText();
@@ -2377,6 +2463,7 @@ export default async (req) => {
       if (target) {
         target.status = "reversed";
         await store.set("purchases:" + memberId, JSON.stringify(purchases));
+        await applyFounding(store, memberId);
         await applyTierBonuses(store, memberId);
         await recordEvent({ verified: true, credited: false, reversed: true, member_id: memberId, payout, reversed_id: target.id });
       } else {
@@ -2408,6 +2495,7 @@ export default async (req) => {
       goal_id: null,
     });
     await store.set("purchases:" + memberId, JSON.stringify(purchases));
+    await applyFounding(store, memberId);
     await applyTierBonuses(store, memberId);
     await recordEvent({ verified: true, credited: true, member_id: memberId, payout, member_share: memberShare, share_pct: sharePct });
     return one();
@@ -2750,6 +2838,7 @@ export default async (req) => {
           member_share: claim.member_share, status: "confirmed",
         });
         await store.set("purchases:" + claim.member_id, JSON.stringify(purchases));
+        await applyFounding(store, claim.member_id);
       }
     }
     return json({ ok: true, claim }, 200, origin);
